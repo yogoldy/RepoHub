@@ -42,19 +42,34 @@ On a new Mac, link the same account and press **Find copies**.
 
 ### Restore by hand, without Repo Hub
 
-You need the recovery code and the free program [age](https://age-encryption.org), version 1.3 or newer (`brew install age`).
+You need your Google account and your recovery code. The same steps are in the note beside the copies.
 
-1. In Google Drive, open the folder **Repo Hub copies** and download the file.
-2. Make a new, empty folder and open Terminal in it.
-3. Run this, with the name of your file:
+1. In Google Drive, open the folder **Repo Hub copies** and download the files you need. Their names don't say which folder is inside, so if you aren't sure, download them all. You see each folder's name when it is opened.
+2. On a Mac without Repo Hub, install the free program [age](https://age-encryption.org), version 1.3 or newer (`brew install age`).
+3. Open the app **Terminal** (press Command-Space and type *Terminal*), paste all of these lines and press Return:
 
    ```sh
-   age --decrypt -i - ~/Downloads/NAME.tar.gz.age | tar -xpzf -
+   (
+   set -o pipefail
+   PATH="$PATH:/Applications/Repo Hub.app/Contents/Resources/age"
+   printf 'Paste your recovery code, then press Return. It stays hidden: '
+   read -rs CODE; echo
+   mkdir -p ~/"Opened copies"
+   for FILE in ~/Downloads/repohub-*.age; do
+     OUT=~/"Opened copies/$(basename "$FILE" .age)"
+     if mkdir "$OUT" && age --decrypt -i <(printf '%s\n' "$CODE") "$FILE" | tar -xpzf - -C "$OUT"
+     then echo "OPENED: $(ls "$OUT")"
+     else echo "NOT OPENED: $FILE"; rmdir "$OUT" 2>/dev/null
+     fi
+   done
+   echo 'Finished. Look in the folder "Opened copies" in your home folder.'
+   )
    ```
 
-4. Paste the recovery code, press Return, then press Control-D **twice**. The code stays visible in that window, so close it afterwards.
+4. It asks for your recovery code. Paste it and press Return. You won't see it.
+5. Wait for the word **OPENED**. The folders are then in **Opened copies** in your home folder.
 
-A Mac with Repo Hub already has the program: use `"/Applications/Repo Hub.app/Contents/Resources/age/age"` instead of `age`. If a restored folder is a linked Git checkout, don't run Git in it: its `.git` file still points at the original repo.
+**NOT OPENED** means that the code doesn't fit, the download isn't complete, or that copy was opened before. Nothing is ever replaced, and a folder left behind by a copy that was NOT OPENED is incomplete. If a restored folder is a linked Git checkout, don't run Git in it: its `.git` file still points at the original repo.
 
 ## Turn it off
 

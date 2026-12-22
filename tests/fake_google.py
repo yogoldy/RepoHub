@@ -152,7 +152,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return action(self, *match.groups())
         self.problem(404, "unknownRoute")
 
-    do_GET = do_POST = do_PUT = do_DELETE = handle_any
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
 
     # Answers
 
@@ -285,6 +285,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         del account.files[identity]
         self.answer(204)
 
+    def rewrite(self, identity):
+        if not (account := self.account()):
+            return
+        content = self.body()
+        if identity not in account.files:
+            return self.problem(404)
+        account.files[identity]["bytes"] = content
+        self.answer(200, {"id": identity})
+
     def create(self):
         if not (account := self.account()):
             return
@@ -362,7 +371,7 @@ ROUTES = (
     ("GET", "/drive/v3/files", Handler.listing), ("POST", "/drive/v3/files", Handler.create),
     ("GET", r"/drive/v3/files/(\w+)", Handler.file), ("DELETE", r"/drive/v3/files/(\w+)", Handler.remove),
     ("POST", "/upload/drive/v3/files", Handler.upload), ("PUT", "/upload/drive/v3/files", Handler.session),
-    ("POST", "/control", Handler.control))
+    ("PATCH", r"/upload/drive/v3/files/(\w+)", Handler.rewrite), ("POST", "/control", Handler.control))
 
 
 if __name__ == "__main__":

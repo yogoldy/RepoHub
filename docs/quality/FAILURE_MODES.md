@@ -1352,9 +1352,9 @@ Another account stops the job before anything is sent, restored or deleted. Ther
 
 ## GR42 — A Google Drive copy is encrypted, complete and can be opened by hand
 
-A copy could leave the Mac unencrypted, use a key nobody has, hold an archive that can't be restored, or come with instructions that don't work. In a terminal, age needs Control-D twice; a test through a pipe did not show that.
+A copy could leave the Mac unencrypted, use a key nobody has, hold an archive that can't be restored, or come with instructions that don't work. Steps can also work and still fail a person: the first ones waited without a word, needed Control-D twice and left the code on screen.
 
-Encrypt the verified archive as a stream with the public key whose recovery code was pasted back and tested. Compare the archive's checksum while reading it. Type the written steps into a real terminal in a test.
+Encrypt the verified archive as a stream with the public key whose recovery code was pasted back and tested. Compare the archive's checksum while reading it. The steps ask for the code, keep it hidden and say OPENED. Paste them into real terminals in a test. Renew an earlier note only while it is exactly as Repo Hub wrote it.
 
 No unencrypted temporary file exists, an untested key or an unusable archive is refused, and a copy opens with only age and tar.
 
@@ -1367,7 +1367,8 @@ No unencrypted temporary file exists, an untested key or an unusable archive is 
 - `test_drive_restore.DriveRestoreTests.test_a_new_mac_finds_opens_and_checks_a_copy_without_any_record`
 - `test_drive_restore.DriveRestoreTests.test_a_changed_missing_or_foreign_file_is_not_restored`
 - `test_drive_restore.DriveRestoreTests.test_the_copy_opens_with_only_age_and_tar`
-- `test_drive_restore.DriveRestoreTests.test_the_note_works_when_typed_in_terminal`
+- `test_drive_copies.DriveCopyTests.test_an_earlier_note_is_renewed_but_never_one_that_somebody_changed`
+- `test_drive_restore.DriveRestoreTests.test_the_note_works_when_pasted_in_terminal`
 - `test_drive_restore.WorkerTests.test_an_interrupted_restore_drops_the_unencrypted_archive_first_and_is_cleaned_later`
 
 **Remaining exposure:** A lost recovery code can't be replaced for copies that already exist.

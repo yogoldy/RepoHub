@@ -31,22 +31,40 @@ DRIVE_MARGIN = 50 * 1024 ** 2
 RECIPIENT = re.compile(r"age1pq1[02-9ac-hj-np-z]{1900,2100}")
 FOLDER_NAME = "Repo Hub copies"
 NOTE_NAME = "How to open these files.txt"
-NOTE = """These files are encrypted copies made by Repo Hub, a backup app for the Mac.
+NOTE = r"""These files are encrypted copies made by Repo Hub, a backup app for the Mac.
 Each one is a folder, packed with tar and gzip and encrypted with age (https://age-encryption.org).
 
 To open one in Repo Hub: Settings > Google Drive copies > Restore.
 
-To open one without Repo Hub:
-1. Install age, version 1.3 or newer.
-2. Download the file and make a new, empty folder.
-3. In Terminal, in that folder, run:
-   age --decrypt -i - ~/Downloads/NAME.tar.gz.age | tar -xpzf -
-4. Paste the recovery code, press Return, then press Control-D twice.
-   The code stays visible in that window, so close it afterwards.
+To open them without Repo Hub:
+1. Download the files you need. Their names don't say which folder is inside, so if you
+   aren't sure, download them all. You see each folder's name when it is opened.
+2. On a Mac without Repo Hub, install the free program age, version 1.3 or newer.
+3. Open the app Terminal, paste all of the lines below and press Return.
+4. It asks for your recovery code. Paste it and press Return. You won't see it.
+5. Wait for the word OPENED. The folders are then in "Opened copies" in your home folder.
+
+(
+set -o pipefail
+PATH="$PATH:/Applications/Repo Hub.app/Contents/Resources/age"
+printf 'Paste your recovery code, then press Return. It stays hidden: '
+read -rs CODE; echo
+mkdir -p ~/"Opened copies"
+for FILE in ~/Downloads/repohub-*.age; do
+  OUT=~/"Opened copies/$(basename "$FILE" .age)"
+  if mkdir "$OUT" && age --decrypt -i <(printf '%s\n' "$CODE") "$FILE" | tar -xpzf - -C "$OUT"
+  then echo "OPENED: $(ls "$OUT")"
+  else echo "NOT OPENED: $FILE"; rmdir "$OUT" 2>/dev/null
+  fi
+done
+echo 'Finished. Look in the folder "Opened copies" in your home folder.'
+)
 
 Without the recovery code nobody can open these files.
 Please don't edit, rename or move them. Repo Hub replaces them itself.
 """
+NOTE_VERSION = hashlib.sha256(NOTE.encode()).hexdigest()
+EARLIER_NOTES = {"33173689d5875fdec316f8ec00b7b10f705794f6216851b266e3e14be06aacb4"}
 LABEL_START = b"\x1f\x8b\x08\x10\x00\x00\x00\x00\x00\x03"  # An empty gzip part whose comment is the label.
 LABEL_END = b"\x00\x03\x00" + b"\x00" * 8
 LABEL_BYTES = 256 * 1024
@@ -524,6 +542,8 @@ class Copies:
             if found and found.get("trashed") is False and found.get("mimeType") == FOLDER_TYPE:
                 if not saved.get("note_done"):
                     self.leave_note(saved, client)
+                elif saved.get("note_version") != NOTE_VERSION:
+                    self.renew_note(saved, client)
                 return saved["folder"]
             if found is None and not saved.get("folder_done"):
                 return self.make_place(saved, client)
@@ -545,7 +565,18 @@ class Copies:
     def leave_note(self, saved, client):
         client.create({"id": saved["note"], "name": NOTE_NAME, "mimeType": "text/plain", "parents": [saved["folder"]],
                        "appProperties": {"repohub": "note"}}, NOTE)
-        saved["note_done"] = True
+        saved.update(note_done=True, note_version=NOTE_VERSION)
+        self.records.save()
+
+    def renew_note(self, saved, client):
+        """Bring better instructions to a note that is still exactly as an earlier version wrote it."""
+        try:
+            for note in client.marked("note"):
+                if note.get("ownedByMe") is True and note.get("sha256Checksum") in EARLIER_NOTES:
+                    client.replace_text(note["id"], NOTE)
+        except DriveError:
+            return  # The earlier note works too. It never holds up a copy, and the next one tries again.
+        saved["note_version"] = NOTE_VERSION
         self.records.save()
 
     # MARK: Looking after copies

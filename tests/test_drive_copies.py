@@ -58,6 +58,28 @@ class DriveCopyTests(DriveCase):
         self.assertEqual(note["bytes"].decode(), NOTE)
         self.assertNotIn("Example", NOTE)
 
+    def test_an_earlier_note_is_renewed_but_never_one_that_somebody_changed(self):
+        self.run_once()
+        note = next(item for item in self.personal.files.values() if item["appProperties"]["repohub"] == "note")
+        earlier = b"The instructions of an earlier version"
+
+        def copy_again(text, contents):
+            records = json.loads((self.state / "drive/state.json").read_text())
+            records["places"]["1001"].pop("note_version", None)
+            (self.state / "drive/state.json").write_text(json.dumps(records))
+            note["bytes"] = contents
+            self.second_backup(text)
+            with patch("drive_copies.EARLIER_NOTES", {hashlib.sha256(earlier).hexdigest()}):
+                self.run_once()
+            self.assertEqual([self.content(copy) for copy in self.google.copies("1001")], [text])
+        copy_again("second", earlier)
+        self.assertEqual(note["bytes"].decode(), NOTE)
+        copy_again("third", b"My own remarks")
+        self.assertEqual(note["bytes"], b"My own remarks")
+        self.google.fail("PATCH", "/upload/", 403, reason="insufficientFilePermissions")
+        copy_again("fourth", earlier)
+        self.assertEqual(note["bytes"], earlier)
+
     def test_nothing_is_sent_when_everything_is_off_or_unchanged(self):
         self.choose("Example-1", None)
         self.run_once()

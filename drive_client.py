@@ -271,6 +271,11 @@ class DriveClient:
             kind = "multipart/related; boundary=" + edge
         self.ask("POST", path, query, body, {"Content-Type": kind}, accept=(200, 201, 409))
 
+    def replace_text(self, file_id, text):
+        """Give a small text file new contents. Repeating it changes nothing more."""
+        self.ask("PATCH", "/upload/drive/v3/files/" + urllib.parse.quote(file_id, safe=""),
+                 {"uploadType": "media", "fields": "id"}, text.encode(), {"Content-Type": "text/plain; charset=UTF-8"})
+
     def start_upload(self, metadata, size):
         """Open a resumable session. No file exists until its last byte arrives, so this can be repeated."""
         reply = self.ask("POST", "/upload/drive/v3/files", {"uploadType": "resumable", "fields": FILE_FIELDS},

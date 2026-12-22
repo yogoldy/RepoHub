@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import select
 import signal
 import subprocess
 import sys
@@ -147,7 +148,6 @@ class DriveRestoreTests(WorkerCase):
 
     def test_the_copy_opens_with_only_age_and_tar(self):
         file_id = self.copy()
-        self.assertIn("age --decrypt -i - ~/Downloads/NAME.tar.gz.age | tar -xpzf -", NOTE)
         folder = self.base / "by hand"
         folder.mkdir()
         (folder / "NAME.tar.gz.age").write_bytes(self.personal.files[file_id]["bytes"])
@@ -157,30 +157,55 @@ class DriveRestoreTests(WorkerCase):
         self.assertEqual((done.returncode, done.stderr), (0, b""))
         self.assertEqual((folder / "Example/notes.txt").read_text(), "first")
 
-    def test_the_note_works_when_typed_in_terminal(self):
-        """Real terminals matter: age reads on after the first Control-D, which a pipe can't show."""
-        self.assertIn("press Return, then press Control-D twice", NOTE)
-        file_id = self.copy()
-        folder = self.base / "by hand"
-        folder.mkdir()
-        (self.base / "NAME.tar.gz.age").write_bytes(self.personal.files[file_id]["bytes"])
-        command = next(line.strip() for line in NOTE.splitlines() if "age --decrypt" in line)
-        command = command.replace("~/Downloads", "..").replace("age --decrypt", str(age_tools.folder() / "age") + " --decrypt")
+    def paste_the_steps(self, shell, home, code):
+        """Paste the note's lines into a real terminal window, then the code, as a person would."""
+        lines = NOTE[NOTE.index("\n(\n") + 1:NOTE.index("\n)\n") + 3]
+        guide = (ROOT / "docs/DRIVE_COPIES.md").read_text()
+        self.assertIn("".join("   " + line + "\n" for line in lines.splitlines()), guide, "The guide and the note differ")
         terminal, inside = pty.openpty()
         self.addCleanup(os.close, terminal)
-        child = subprocess.Popen(["/bin/sh", "-c", command], cwd=folder, stdin=inside, stdout=inside, stderr=inside,
-                                 start_new_session=True)
+        child = subprocess.Popen(shell, cwd=home, stdin=inside, stdout=inside, stderr=inside, start_new_session=True,
+                                 env={"HOME": str(home), "PATH": str(age_tools.folder()) + ":/usr/bin:/bin", "TERM": "dumb"})
         os.close(inside)
-        for pause, typed in ((0.5, self.code.encode() + b"\n"), (0.2, b"\x04"), (0.2, b"\x04")):
-            time.sleep(pause)
-            os.write(terminal, typed)
+        shown = b""
+
+        def wait_for(text):  # At the start of a line, so the pasted lines themselves don't count.
+            nonlocal shown
+            deadline = time.monotonic() + 20
+            while b"\n" + text not in shown:
+                ready = select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0]
+                self.assertTrue(ready, "Terminal never showed %r, only %r" % (text, shown[-600:]))
+                shown += os.read(terminal, 4096)
         try:
-            self.assertEqual(child.wait(15), 0)
-        except subprocess.TimeoutExpired:
+            time.sleep(0.5)
+            os.write(terminal, lines.replace("\n", "\r").encode())
+            wait_for(b"Paste your recovery code, then press Return. It stays hidden: ")
+            time.sleep(0.3)
+            os.write(terminal, code.encode() + b"\r")
+            wait_for(b"Finished. Look in")
+        finally:
             os.killpg(child.pid, signal.SIGKILL)
             child.wait()
-            self.fail("The steps in the note never finished")
-        self.assertEqual((folder / "Example/notes.txt").read_text(), "first")
+        self.assertNotIn(code.encode(), shown, "The code must stay hidden")
+        return shown.decode()
+
+    def test_the_note_works_when_pasted_in_terminal(self):
+        """Only a real terminal shows whether a person gets asked, sees an answer, and keeps the code hidden."""
+        file_id = self.copy()
+        for shell in (["/bin/zsh", "-f", "-i"], ["/bin/bash", "--norc", "--noprofile", "-i"]):
+            with self.subTest(shell[0]):
+                home = self.base / Path(shell[0]).name
+                (home / "Downloads").mkdir(parents=True)
+                (home / "Downloads/repohub-0123-2026-12-22.tar.gz.age").write_bytes(self.personal.files[file_id]["bytes"])
+                wrong = self.paste_the_steps(shell, home, "AGE-SECRET-KEY-PQ-WRONG")
+                self.assertIn("NOT OPENED: " + str(home), wrong)
+                self.assertNotIn("OPENED: Example", wrong)
+                self.assertIn("OPENED: Example", self.paste_the_steps(shell, home, self.code))
+                opened = home / "Opened copies/repohub-0123-2026-12-22.tar.gz/Example/notes.txt"
+                self.assertEqual(opened.read_text(), "first")
+                opened.write_text("changed since")
+                self.assertIn("NOT OPENED: " + str(home), self.paste_the_steps(shell, home, self.code))
+                self.assertEqual(opened.read_text(), "changed since")
 
     def test_a_label_is_only_read_from_its_exact_form(self):
         path = self.base / "sample"
