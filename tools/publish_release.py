@@ -236,7 +236,8 @@ def build_artifacts(work, plan, mode, notary_key, update_key):
     personal = mode == 'personal_adhoc'
     build(app, cache, plan['version'], plan['build'], 'com.leogoldberg.repohub',
           plan['feed_url'], os.environ['REPOHUB_UPDATE_PUBLIC_KEY'], personal=personal,
-          signing_identity=None if personal else os.environ['REPOHUB_SIGNING_IDENTITY'])
+          signing_identity=None if personal else os.environ['REPOHUB_SIGNING_IDENTITY'],
+          google_client_file=os.environ.get('REPOHUB_GOOGLE_CLIENT_FILE'))
     if not personal:
         submission = work / 'notarization.zip'
         command(['/usr/bin/ditto', '-c', '-k', '--keepParent', str(app), str(submission)])

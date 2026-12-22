@@ -148,13 +148,14 @@ class PolicyTests(unittest.TestCase):
 
 class HealthTests(unittest.TestCase):
     def test_stale_scan_cloud_and_hash_each_revoke_freshness(self):
-        for field, delta in [('scan', 121), ('cloud', 46), ('hash', 1021)]:
-            status = status_at(5000)
+        for field, delta in [('scan', 121), ('cloud', 46), ('hash', 2 * 86400 + 21601)]:
+            now = 1_000_000
+            status = status_at(now)
             if field == 'scan':
-                status['scanned_at'] = stamp(5000-delta)
+                status['scanned_at'] = stamp(now - delta)
             else:
-                status['repos'][0]['cloud' if field == 'cloud' else 'verification']['checked_at'] = stamp(5000-delta)
-            annotate_health(status, {}, 5000)
+                status['repos'][0]['cloud' if field == 'cloud' else 'verification']['checked_at'] = stamp(now - delta)
+            annotate_health(status, {}, now)
             self.assertFalse(status['repos'][0]['health']['fresh'])
         status = status_at(5000)
         annotate_health(status, {}, 5000)
@@ -222,9 +223,11 @@ class HealthTests(unittest.TestCase):
         self.assertTrue(tracker.update(status, 5261))
 
     def test_ignored_finder_receipt_also_requires_fresh_hash_check(self):
-        status = status_at(5000)
-        status['repos'][0]['verification'].update(state='different', ignored_finder_only=True, checked_at=stamp(3979))
-        annotate_health(status, {}, 5000)
+        now = 1_000_000
+        status = status_at(now)
+        status['repos'][0]['verification'].update(state='different', ignored_finder_only=True,
+                                                  checked_at=stamp(now - 2 * 86400 - 21601))
+        annotate_health(status, {}, now)
         self.assertFalse(status['repos'][0]['health']['fresh'])
 
     def test_future_or_missing_checks_cannot_stay_green(self):

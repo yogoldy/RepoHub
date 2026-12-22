@@ -39,7 +39,7 @@ Cards show identity, one category icon and a compact label. The selected panel
 leads with the active explanation, then evidence, observed progress and last
 created archive time. Schedule reads the existing effective per-repo policy and
 power source; it never fabricates an exact next-run time. Unknown/invalid inputs
-stay unavailable. Technical details preserve Finder exceptions, last hash/upload
+stay unavailable. **More** preserves Finder exceptions, last hash/upload
 checks and archive size. Expansion survives polling and per-repo selection.
 Only actual current-archive upload activity receives a progress bar; pending,
 unknown, changed and failed states do not borrow another archive's progress.
@@ -54,7 +54,7 @@ insufficient to verify layout in the installed WebKit view.
 
 ## Report the selected status
 
-Report this status opens the existing glitch composer. Only fixed presentation
+Under **More**, **Report a problem with this status** opens the existing glitch composer. Only fixed presentation
 label/headline text is suggested for a fresh draft. It does not inject the repo
 name, filesystem path, exact dates, hashes or exception prose. Existing glitch
 prose is preserved when another selected status is reported; the composer shows
@@ -69,7 +69,7 @@ send, and the existing denied/ambiguous/explicit-send flow.
 
 For browser verification, use a fresh synthetic helper, state directory and destination on a
 separate port, with Keychain access, provider reads and external Send disabled.
-Click Report this status, edit the synthetic text and prepare
+Open **More**, click Report a problem with this status, edit the synthetic text and prepare
 a local preview with typed diagnostic attachments. Expect
 Nothing sent and a disabled Send button while disconnected. Check the logs for the expected
 new UI vocabulary with zero presentation disagreements and no delivery events.

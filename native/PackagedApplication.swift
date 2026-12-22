@@ -62,7 +62,7 @@ final class PackagedApplication {
                 "sources": ["mode": "manual", "paths": []] as [String: Any], "setup_required": true,
                 "backup_root": cloud.appendingPathComponent("Repository Backups").path,
                 "retention": "latest", "require_upload_before_prune": true,
-                "scan_seconds": 30, "cloud_seconds": 5, "verification_seconds": 900]
+                "scan_seconds": 30, "cloud_seconds": 5]
             let descriptor = open(configURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
             if descriptor < 0 { throw Failure.configurationInvalid }
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)

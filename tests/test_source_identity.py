@@ -25,7 +25,7 @@ class IdentityTests(unittest.TestCase):
         self.hub.backup(keys=[self.ids[self.a]]);self.assertNotEqual(self.hub.index[self.ids[self.a]]['archive'],self.before['archive'])
     def test_original_directory_restores_without_identity_reset(self):
         old=self.a.with_name('held-original');self.a.rename(old)
-        self.hub.scan(force=True);self.hub.backup(keys=[self.ids[self.a]]);self.kept()
+        self.hub.scan(force=True);self.hub.backup();self.kept()
         old.rename(self.a);self.hub.scan(force=True)
         self.assertNotIn('error',next(r for r in self.hub.status['repos'] if r['id']==self.ids[self.a]))
     def test_volume_mismatch_cannot_be_hidden_by_same_inode(self):

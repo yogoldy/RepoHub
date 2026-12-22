@@ -18,7 +18,7 @@ def edit_entries(entries):
     """Quiet-period hints only. Full content hashes still decide whether to copy."""
     result = []
     for relative, mode, size, mtime, link in entries:
-        if Path(relative).name == ".DS_Store" and stat.S_ISREG(mode):
+        if relative.rpartition("/")[2] == ".DS_Store" and stat.S_ISREG(mode):
             continue
         # Directory timestamps/sizes change when Finder writes a .DS_Store.
         result.append((relative, mode, 0 if stat.S_ISDIR(mode) else size,

@@ -135,7 +135,7 @@ class HubTests(unittest.TestCase):
         original = tree_entries
         with patch("repohub.tree_entries", side_effect=lambda root: original(root) + [("new", 0, 0, 0, "")]):
             # A content manifest detecting changed source has a typed retry outcome.
-            with patch("repohub.content_manifest", side_effect=SourceChanged("source moved")):
+            with patch("repohub.pack_source", side_effect=SourceChanged("source moved")):
                 with self.assertRaises(SourceChanged): verify_current(self.repo, saved)
         with patch("repohub.archive_stamp", side_effect=[(1,), (2,)]):
             with self.assertRaisesRegex(RuntimeError, "Backup archive changed") as caught:
@@ -587,10 +587,10 @@ class HubTests(unittest.TestCase):
         key = workspace_id("Example")
         previous = Path(self.hub.index[key]["archive"])
         (self.repo / "work.txt").write_text("newer work")
-        def fail_cloud_index(path, value):
+        def fail_cloud_index(path, value, **options):
             if Path(path) == self.hub.backups / "index.json":
                 raise OSError("index publication failed")
-            atomic_json(path, value)
+            atomic_json(path, value, **options)
         with patch("repohub.atomic_json", side_effect=fail_cloud_index):
             self.hub.backup()
         self.assertTrue(previous.is_file())

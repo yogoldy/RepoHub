@@ -6,6 +6,7 @@ import math
 from datetime import datetime
 from pathlib import Path
 import threading
+import time
 from diagnostics import diagnostic_ref
 
 PHASES = {'background', 'stale', 'error', 'copying', 'changed', 'verifying', 'ready', 'uploading', 'pending', 'unknown'}
@@ -285,9 +286,25 @@ def safe_samples(row):
     return result
 
 
+BASELINE_SECONDS = 3600  # Unchanged facts are written again this often, so any part of the log can be read alone.
+COUNTDOWN_FIELDS = {'scan_id', 'verification_checked_at', 'schedule_evidence', 'backup_location'}
+
+
+def lasting_facts(facts):
+    """The facts that say something new when they change; times that only advance do not."""
+    schedule = facts.get('schedule_evidence') or {}
+    return {**{key: value for key, value in facts.items() if key not in COUNTDOWN_FIELDS},
+            'schedule': [schedule.get('state'), schedule.get('reason')],
+            'location': (facts.get('backup_location') or {}).get('state')}
+
+
 class ChangeEvidence:
-    def __init__(self, log):
+    def __init__(self, log, monotonic=time.monotonic):
         self.log = log
+        self.monotonic = monotonic
+        self.baseline_at = None
+        self.logged_facts = {}
+        self.logged_menu_bar = None
         self.lock = threading.RLock()
         self.last_repo = {}
         self.snapshots = OrderedDict()
@@ -352,8 +369,13 @@ class ChangeEvidence:
             if identity not in self.snapshots:
                 self.snapshots[identity] = projection
                 self.menu_contexts[identity] = menu_context
-                self.log.emit('status_snapshot', observation_id=identity, scan_id=status.get('scan_id'), repo_count=len(projection))
-                for facts in projection.values():
+                self.start_baseline()
+                lasting = {key: lasting_facts(facts) for key, facts in projection.items()}
+                changed = [facts for key, facts in projection.items() if self.logged_facts.get(key) != lasting[key]]
+                if changed or lasting.keys() != self.logged_facts.keys():
+                    self.log.emit('status_snapshot', observation_id=identity, scan_id=status.get('scan_id'), repo_count=len(projection))
+                self.logged_facts = lasting
+                for facts in changed:
                     self.log.emit('status_repo', observation_id=identity, scan_id=facts.get('scan_id'),
                                   repo_ref=facts['repo_ref'], archive_ref=facts['archive_ref'], run_id=facts['active_run_id'] or facts['run_id'],
                                   reason=facts['change_reason'],
@@ -369,6 +391,14 @@ class ChangeEvidence:
                     self.menu_contexts.pop(old, None)
             self.last_repo = {key: value for key, value in self.last_repo.items() if key in projection}
         return identity
+
+    def start_baseline(self):
+        """Forget what was logged once an hour, so everything is recorded again. Call with self.lock held."""
+        now = self.monotonic()
+        if self.baseline_at is None or now - self.baseline_at >= BASELINE_SECONDS:
+            self.baseline_at = now
+            self.logged_facts, self.logged_menu_bar = {}, None
+            self.clients.clear()
 
     def menu_bar_presentation(self, payload):
         """Check the native aggregate against the existing diagnostic status oracle."""
@@ -414,10 +444,13 @@ class ChangeEvidence:
             matches = payload['count'] == count and payload['title'] == title
             symbol = {' !': 'attention', ' ↻': 'activity', ' ↑': 'upload', '': 'none'}.get(
                 payload['title'], 'count')
-            self.log.emit('menu_bar_presented', observation_id=payload['observation_id'],
-                          policy_version=payload['policy_version'], native=True,
-                          menu_count_mode=payload['mode'], menu_count=payload['count'],
-                          menu_symbol=symbol, result='complete' if matches else 'failed')
+            shown = (payload['policy_version'], payload['mode'], payload['count'], symbol, matches)
+            if shown != self.logged_menu_bar:
+                self.logged_menu_bar = shown
+                self.log.emit('menu_bar_presented', observation_id=payload['observation_id'],
+                              policy_version=payload['policy_version'], native=True,
+                              menu_count_mode=payload['mode'], menu_count=payload['count'],
+                              menu_symbol=symbol, result='complete' if matches else 'failed')
             if not matches:
                 self.log.emit('menu_bar_disagreement', severity='warning',
                               observation_id=payload['observation_id'], result='failed',
@@ -487,16 +520,26 @@ class ChangeEvidence:
                 raise ValueError('Presentation must describe the visible observed repo list')
             client, observation = payload['client_id'], payload['observation_id']
             frame_fields = {'view_scope': 'expanded' if selected else 'overview'} if compact_frame else {}
-            self.log.emit('ui_frame', **frame_fields, client_id=client, observation_id=observation,
-                          surface=payload['surface'], native=payload['native'], policy_version=payload['policy_version'], client_freshness=freshness, repo_count=len(rows))
-            previous = self.clients.pop(client, {})
-            current = {}
+            frame = (payload['surface'], payload['native'], payload['policy_version'], freshness,
+                     frame_fields.get('view_scope'), len(rows))
+            known_frame, previous, recorded = self.clients.pop(client, (None, {}, {}))
+            if frame != known_frame:
+                self.log.emit('ui_frame', **frame_fields, client_id=client, observation_id=observation,
+                              surface=payload['surface'], native=payload['native'], policy_version=payload['policy_version'], client_freshness=freshness, repo_count=len(rows))
+            current, meanings = {}, {}
             displays = self.displays.setdefault(observation, {})
             for row in rows:
                 key = row['repo_id']
                 signature = (observation, freshness, payload['policy_version'], row['phase'], row['display_label'], row['ready'], row.get('category'), row.get('display_headline'), json.dumps({field: row.get(field) for field in ('timing', 'card_timing', 'detail_timing')}, sort_keys=True))
                 current[key] = signature
                 repo_ref = snapshot[key]['repo_ref']
+                # Every new observation is still checked. Only a new answer, or a wrong one, is written.
+                meanings[key] = (freshness, payload['policy_version'], row['phase'], row['display_label'], row['ready'],
+                                 row.get('category'), row.get('display_headline'), key == selected,
+                                 (row.get('timing') or {}).get('schedule_state'), (row.get('timing') or {}).get('timing_reason'),
+                                 (row.get('timing') or {}).get('location_state'), (row.get('timing') or {}).get('inclusion_state'),
+                                 lasting_facts(snapshot[key]))
+                new_answer = recorded.get(key) != meanings[key]
                 if previous.get(key) != signature:
                     reason = (icon_reason(row, snapshot[key], payload['policy_version']) if freshness == 'current' else
                               ('client_' + freshness if row['phase'] == 'stale' and row['ready'] is False and row['display_label'] == stale_label else 'presentation_inputs_disagree'))
@@ -510,16 +553,20 @@ class ChangeEvidence:
                         self.log.emit('presentation_input_disagreement', severity='warning', repo_ref=repo_ref,
                                       observation_id=observation, surface=payload['surface'], native=payload['native'],
                                       phase=row['phase'], display_label=row['display_label'], reason=reason)
-                    self.log.emit('ui_presented', repo_ref=repo_ref, client_id=client, observation_id=observation,
-                                  surface=payload['surface'], native=payload['native'], policy_version=payload['policy_version'],
-                                  client_freshness=freshness, **text_fields, phase=row['phase'], display_label=row['display_label'], result='ready' if row['ready'] else 'not_ready',
-                                  run_id=snapshot[key]['active_run_id'] or snapshot[key]['run_id'], archive_ref=snapshot[key]['archive_ref'],
-                                  reason=reason)
+                    if reason == 'presentation_inputs_disagree':
+                        meanings[key] = None  # A recovery from a wrong display is news as well.
+                    if new_answer or reason == 'presentation_inputs_disagree':
+                        self.log.emit('ui_presented', repo_ref=repo_ref, client_id=client, observation_id=observation,
+                                      surface=payload['surface'], native=payload['native'], policy_version=payload['policy_version'],
+                                      client_freshness=freshness, **text_fields, phase=row['phase'], display_label=row['display_label'], result='ready' if row['ready'] else 'not_ready',
+                                      run_id=snapshot[key]['active_run_id'] or snapshot[key]['run_id'], archive_ref=snapshot[key]['archive_ref'],
+                                      reason=reason)
                 if 'timing' in row and previous.get(key) != signature:
                     expected_timing = timing_receipt(snapshot[key], freshness)
                     receipts = {'card' if compact_frame else 'detail': row['timing']}
                     if compact_frame and key == selected:
                         receipts['detail'] = row['detail_timing']['receipt']
+                    results = {}
                     for timing_surface, receipt in receipts.items():
                         timing_good = receipt == expected_timing
                         if compact_frame and timing_surface == 'card':
@@ -528,7 +575,13 @@ class ChangeEvidence:
                                 **compact, 'text_matches': True}
                         elif compact_frame:
                             timing_good = timing_good and row['detail_timing']['text_matches']
-                        safe_fields = {field: receipt[field] for field in
+                        results[timing_surface] = timing_good
+                    if not all(results.values()):
+                        meanings[key] = None
+                    for timing_surface, timing_good in results.items():
+                        if not new_answer and all(results.values()):
+                            break
+                        safe_fields = {field: receipts[timing_surface][field] for field in
                                        ('schedule_state', 'timing_reason', 'location_state',
                                         'remaining_minutes', 'inclusion_state')}
                         self.log.emit('ui_timing', repo_ref=repo_ref, observation_id=observation,
@@ -549,7 +602,7 @@ class ChangeEvidence:
                                       observation_id=observation, client_id=client, surface=payload['surface'], native=payload['native'],
                                       phase=row['phase'], display_label=row['display_label'], result='views_differ')
                 peers[view] = rendered
-            self.clients[client] = current
+            self.clients[client] = (frame, current, meanings)
             while len(self.clients) > 32:
                 self.clients.popitem(last=False)
         return {'recorded': True}

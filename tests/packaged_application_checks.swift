@@ -37,6 +37,15 @@ import CryptoKit
         defer { preferences.removePersistentDomain(forName: identity) }
         preferences.set(["channel": "dev", "revision": UUID().uuidString],
             forKey: UpdateChannelSettings.key)
+        // The answer comes from the last status check, never from waiting for the helper.
+        let idle: [String: Any] = ["backup": ["running": false]]
+        precondition(HelperActivity.from(status: idle, age: 5) == .idle)
+        precondition(HelperActivity.from(status: ["backup": ["running": true]], age: 5) == .busy)
+        precondition(HelperActivity.from(status: [:], age: 5) == .busy)
+        precondition(HelperActivity.from(status: idle.merging(["restore": ["current": ["state": "running"]]]) { $1 }, age: 5) == .busy)
+        precondition(HelperActivity.from(status: idle.merging(["restore": ["current": ["state": "done"]]]) { $1 }, age: 5) == .idle)
+        precondition(HelperActivity.from(status: ["backup": ["running": true]], age: 61) == .unavailable)
+        precondition(HelperActivity.from(status: nil, age: 0) == .unavailable)
         let ordinaryUpdates = AppUpdates(application: application, preferences: preferences)
         ordinaryUpdates.record("ready", reason: "matching_helper")
         let updateFile = application.stateDirectory.appendingPathComponent("update-status.json")

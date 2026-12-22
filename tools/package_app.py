@@ -36,6 +36,17 @@ RUNTIME_MODULES = (
     'git_discovery.py',
     'outside_items.py',
     'setup_service.py',
+    'source_tree.py',
+    'safe_git.py',
+    'saved_files.py',
+    'rebuildable.py',
+    'restore_engine.py',
+    'restore_service.py',
+    'drive_client.py',
+    'drive_copies.py',
+    'drive_restore.py',
+    'drive_worker.py',
+    'content_checks.py',
     'backup_changes.py',
     'backup_lifecycle.py',
     'backup_policy.py',
@@ -49,7 +60,9 @@ RUNTIME_MODULES = (
 )
 NATIVE = ('RepoHub.swift', 'LoginItem.swift', 'BackupReadiness.swift',
           'ProblemAlerts.swift', 'MenuBridge.swift', 'GitHubConnection.swift',
-          'PackagedApplication.swift', 'AppUpdates.swift', 'MenuAppearance.swift')
+          'PackagedApplication.swift', 'AppUpdates.swift', 'MenuAppearance.swift',
+          'GoogleSignIn.swift', 'DriveVault.swift', 'RecoveryCode.swift', 'DriveWorker.swift',
+          'DriveCopies.swift', 'DriveDialogs.swift')
 # The web directory may contain ignored local files. Only declared resources ship;
 # the release gate checks that every served route is covered by this list.
 WEB_ASSETS = (
@@ -59,6 +72,9 @@ WEB_ASSETS = (
     'menu-appearance.js',
     'update-channels.js',
     'outside-items.js',
+    'restore.js',
+    'drive-copies.js',
+    'rebuildable.js',
     'menu.css',
     'menu.html',
     'menu.js',
@@ -174,6 +190,21 @@ def validate_options(identifier, feed, public_key, test):
         raise ValueError('invalid_update_public_key')
 
 
+def google_client(path):
+    """Read a desktop client file downloaded from Google. None builds an app without Google Drive copies."""
+    if path is None:
+        return {}
+    try:
+        client = json.loads(Path(path).read_text())['installed']
+        identifier, secret = client['client_id'], client['client_secret']
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError('invalid_google_client') from None  # Without the contents of the file.
+    if (not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-z-]{10,200}\.apps\.googleusercontent\.com', identifier)
+            or not isinstance(secret, str) or not secret):
+        raise ValueError('invalid_google_client')
+    return {'RepoHubGoogleClientID': identifier, 'RepoHubGoogleClientSecret': secret}
+
+
 def run(*arguments):
     subprocess.run([str(argument) for argument in arguments], check=True)
 
@@ -204,8 +235,9 @@ def update_defaults(test):
 
 
 def build(output, cache, version, build_number, identifier, feed, public_key,
-          test=False, signing_identity=None, personal=False):
+          test=False, signing_identity=None, personal=False, google_client_file=None):
     validate_options(identifier, feed, public_key, test)
+    google = google_client(google_client_file)
     mode = distribution_mode(test, personal, signing_identity)
     if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){0,2}', version):
         raise ValueError('invalid_version')
@@ -225,6 +257,7 @@ def build(output, cache, version, build_number, identifier, feed, public_key,
         unpacked.mkdir()
         extract(dependency('sparkle', cache), unpacked / 'sparkle')
         extract(dependency('python-arm64', cache), unpacked / 'python')
+        extract(dependency('age-arm64', cache), unpacked / 'age')
         app = work / output.name
         contents = app / 'Contents'
         resources = contents / 'Resources'
@@ -236,6 +269,9 @@ def build(output, cache, version, build_number, identifier, feed, public_key,
             shutil.copy2(ROOT / name, runtime / name)
         copy_web_assets(ROOT / 'web', runtime / 'web')
         shutil.copytree(unpacked / 'python/python', resources / 'python', symlinks=True)
+        (resources / 'age').mkdir()
+        for name in ('age', 'age-keygen', 'LICENSE'):
+            shutil.copy2(unpacked / 'age/age' / name, resources / 'age' / name)
         framework = contents / 'Frameworks/Sparkle.framework'
         shutil.copytree(unpacked / 'sparkle/Sparkle.framework', framework, symlinks=True)
         shutil.copy2(unpacked / 'sparkle/LICENSE', resources / 'Sparkle-LICENSE')
@@ -255,13 +291,13 @@ def build(output, cache, version, build_number, identifier, feed, public_key,
                 'NSHighResolutionCapable': True, 'RepoHubPackaged': True,
                 'RepoHubTestMode': test, 'RepoHubPersonalUpdates': personal,
                 'SUFeedURL': feed, 'SUPublicEDKey': public_key, **update_defaults(test),
-                'SUVerifyUpdateBeforeExtraction': True,
+                'SUVerifyUpdateBeforeExtraction': True, **google,
                 'NSAppTransportSecurity': {'NSAllowsLocalNetworking': True}}
         (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
         identity = signing_identity or '-'
         options = ['--options', 'runtime', '--timestamp'] if mode == 'developer_id' else []
         # Sign nested executable code before hashing resources. Never use --deep to sign.
-        for path in sorted((resources / 'python').rglob('*')):
+        for path in [resources / 'age/age', resources / 'age/age-keygen', *sorted((resources / 'python').rglob('*'))]:
             if path.is_file() and not path.is_symlink():
                 with path.open('rb') as source:
                     magic = source.read(4)
@@ -288,7 +324,7 @@ def build(output, cache, version, build_number, identifier, feed, public_key,
         app.rename(output)
     return {'app': str(output), 'source_revision': revision, 'build': build_number,
             'manifest_sha256': sha256(output / 'Contents/Resources/release.json'),
-            'test_only': test, 'distribution': mode, 'notarized': False}
+            'test_only': test, 'distribution': mode, 'notarized': False, 'google_drive_copies': bool(google)}
 
 
 def main():
@@ -304,9 +340,12 @@ def main():
     modes.add_argument('--test', action='store_true')
     modes.add_argument('--personal', action='store_true', help='Explicit personal ad-hoc app; Sparkle archive signing remains required')
     parser.add_argument('--signing-identity')
+    parser.add_argument('--google-client', type=Path,
+                        help='Desktop client file from Google Cloud. Without it the app has no Google Drive copies')
     args = parser.parse_args()
     receipt = build(args.output.absolute(), args.cache.absolute(), args.version, args.build,
-                    args.bundle_id, args.feed, args.public_key, args.test, args.signing_identity, args.personal)
+                    args.bundle_id, args.feed, args.public_key, args.test, args.signing_identity, args.personal,
+                    args.google_client)
     print(json.dumps(receipt, indent=2))
 
 

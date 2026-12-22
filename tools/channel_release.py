@@ -27,7 +27,7 @@ from tools.publish_release import (
     GitHub, build_artifacts, command, personal_signing_material, require_gate,
     selected_mode, signing_material,
 )
-from tools.release_policy import REPOSITORY, release_number
+from tools.release_policy import REPOSITORY, next_build, release_number
 from tools.release_gate import source_fingerprint
 from tools.update_feed import SPARKLE
 
@@ -87,7 +87,7 @@ def verify_package(folder, expected_stage=None):
         expected = validation_record(bool(proof.get('github_run_id')), stage == 'stable')
         if proof['validation'] != expected:
             raise ValueError('candidate_validation_mismatch')
-    if stage == 'stable' and proof.get('acceptance_scope') not in ('pro_and_air', 'pro_only_exception'):
+    if stage == 'stable' and proof.get('acceptance_scope') not in ('both_macs', 'one_mac_exception'):
         raise ValueError('explicit_installed_acceptance_scope_required')
     if stage == 'stable' and ('validation' not in proof
             or type(proof.get('github_run_id')) is not int or proof['github_run_id'] <= 0):
@@ -104,7 +104,7 @@ def write_proof(folder, receipt, stage, run_id=None, acceptance=None, github_run
     if run_id is not None:
         proof['run_id'] = run_id
     if acceptance_scope is not None:
-        if stage != 'stable' or acceptance_scope not in ('pro_and_air', 'pro_only_exception'):
+        if stage != 'stable' or acceptance_scope not in ('both_macs', 'one_mac_exception'):
             raise ValueError('invalid_installed_acceptance_scope')
         proof['acceptance_scope'] = acceptance_scope
     if acceptance is not None:
@@ -124,8 +124,8 @@ def write_proof(folder, receipt, stage, run_id=None, acceptance=None, github_run
     description.text = '\n'.join(label + ': ' + proof['validation'][key] for key, label in (
         ('local_checks', 'Local checks'), ('github_checks', 'GitHub checks'),
         ('installed_acceptance', 'Installed acceptance')))
-    if acceptance_scope == 'pro_only_exception':
-        description.text += '\nInstalled-build coverage: pro. The release-specific exception waives checks for host air.'
+    if acceptance_scope == 'one_mac_exception':
+        description.text += '\nInstalled-build coverage: one test Mac. The release-specific exception waives checks on the second test Mac.'
     previous = item.find('{' + PROOF_NAMESPACE + '}publication')
     if previous is not None:
         item.remove(previous)
@@ -309,9 +309,9 @@ class ChannelGitHub(GitHub):
         self.assert_lock()
         if stage == 'stable':
             _, proof = verify_package(folder, 'stable')
-            acceptance_note = ('installed-build checks for the pro host label. A release-specific exception waives checks for host air.'
-                               if proof['acceptance_scope'] == 'pro_only_exception'
-                               else 'installed-build checks for both required host labels (pro and air).')
+            acceptance_note = ('installed-build checks on one test Mac. A release-specific exception waives checks on the second test Mac.'
+                               if proof['acceptance_scope'] == 'one_mac_exception'
+                               else 'installed-build checks on both test Macs.')
             command(['gh', 'release', 'edit', receipt['tag'], '--repo', REPOSITORY,
                      '--prerelease=false', '--latest', '--title', 'RepoHub ' + receipt['version'],
                      '--notes', 'Promoted unchanged from Dev after local and GitHub checks and '
@@ -418,7 +418,7 @@ def matching_candidate(github, revision):
 
 
 def promote(github, folder, receipt, proof, target, gate, run_id, acceptance=None, approve=None,
-            resume=False, pro_only_exception=None):
+            resume=False, one_mac_exception=None):
     current = proof['channel']
     if not (resume and current == target):
         require_promotion(current, target)
@@ -428,7 +428,7 @@ def promote(github, folder, receipt, proof, target, gate, run_id, acceptance=Non
     if approve != receipt['tag']:
         raise ValueError('explicit_exact_tag_stable_approval_required')
     raw = acceptance.read_bytes() if acceptance else b''
-    acceptance_scope = require_acceptance(json.loads(raw), receipt, pro_only_exception)
+    acceptance_scope = require_acceptance(json.loads(raw), receipt, one_mac_exception)
     if current == 'stable' and proof.get('acceptance_scope') != acceptance_scope:
         raise ValueError('resume_acceptance_scope_changed')
     qualified_proof = dict(proof)
@@ -465,13 +465,17 @@ def main():
     parser.add_argument('--to', choices=['stable'])
     parser.add_argument('--acceptance', type=Path)
     parser.add_argument('--approve-stable')
-    parser.add_argument('--pro-only-exception', metavar='EXACT_TAG',
-                        help='Apply an explicitly approved single-host exception for this exact tag. All pro host checks remain required.')
+    parser.add_argument('--one-mac-exception', metavar='EXACT_TAG',
+                        help='Apply an explicitly approved single-Mac exception for this exact tag. All checks on the first Mac remain required.')
+    parser.add_argument('--minimum-build', type=int, metavar='N',
+                        help='Dev only: use this build number, above the locally built ones, instead of the next unused one')
     parser.add_argument('--publish', action='store_true')
     parser.add_argument('--resume', action='store_true', help='Recheck requirements and finish an interrupted promotion')
     args = parser.parse_args()
     if not args.publish or os.environ.get('REPOHUB_RELEASE_ENABLED') != 'true':
         raise ValueError('explicit_enabled_publication_required')
+    if args.minimum_build is not None and args.operation != 'dev':
+        raise ValueError('minimum_build_is_dev_only')
     os.umask(0o077)
     revision = command(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip()
     if command(['git', 'status', '--porcelain'], cwd=ROOT).strip():
@@ -514,11 +518,10 @@ def main():
                 return
             print(json.dumps(promote(github, folder, receipt, proof, args.to, gate,
                                    args.run_id, args.acceptance, args.approve_stable, args.resume,
-                                   args.pro_only_exception)))
+                                   args.one_mac_exception)))
             return
         history = github.releases()
-        build_number = max((release_number(item) or 0 for item in history), default=0) + 1
-        plan = channel_plan(build_number, revision, args.operation)
+        plan = channel_plan(next_build(history, args.minimum_build), revision, args.operation)
         github.create_candidate(plan)  # Reserve the global build before packaging.
         material = personal_signing_material if mode == 'personal_adhoc' else signing_material
         with material(work) as (notary_key, update_key):

@@ -41,6 +41,39 @@ import Foundation
         precondition(MenuBridge.action(body: ["action": "connectGitHub"], frameURL: setup,
                                       isMainFrame: true, expectedPage: "/setup.html") == nil)
         var count = 0
+        let restoreID = String(repeating: "c", count: 24)
+        precondition(MenuBridge.action(body: ["action": "showRestored", "restore_id": restoreID],
+                                       frameURL: url, isMainFrame: true) == .showRestored)
+        for bad: [String: Any] in [["action": "showRestored"], ["action": "showRestored", "restore_id": "/Users"],
+                                   ["action": "showRestored", "restore_id": restoreID, "path": "/"]] {
+            precondition(MenuBridge.action(body: bad, frameURL: url, isMainFrame: true) == nil)
+        }
+        let folder = NSTemporaryDirectory()
+        func finished(_ changes: [String: Any]) -> [String: Any] {
+            ["restore": ["current": ["id": restoreID, "state": "done", "path": folder].merging(changes) { $1 }]]
+        }
+        precondition(MenuBridge.restoredFolderURL(id: restoreID, status: finished([:])) != nil)
+        precondition(MenuBridge.restoredFolderURL(id: String(repeating: "d", count: 24), status: finished([:])) == nil)
+        for changes in [["state": "running"], ["path": "relative"], ["path": folder + "/missing-synthetic"], ["path": "/etc/hosts"]] {
+            precondition(MenuBridge.restoredFolderURL(id: restoreID, status: finished(changes)) == nil)
+        }
+        func drive(_ fields: [String: Any], page: URL = url, expected: String = "/menu.html") -> DriveCommand? {
+            let body = fields.merging(["action": "drive"]) { $1 }
+            guard MenuBridge.action(body: body, frameURL: page, isMainFrame: true, expectedPage: expected) == .drive else { return nil }
+            return DriveCommand.parse(body)
+        }
+        precondition(drive(["command": "link"]) == .link)
+        precondition(drive(["command": "turn_on", "repo_id": "Example-1", "account": "1001"]) == .choose(repo: "Example-1", account: "1001"))
+        precondition(drive(["command": "turn_off", "repo_id": "Example-1"]) == .choose(repo: "Example-1", account: nil))
+        precondition(drive(["command": "restore", "account": "1001", "file_id": "abc"]) == .restore(account: "1001", file: "abc"))
+        for bad: [String: Any] in [["command": "link", "account": "1001"], ["command": "unlink"], ["command": "nothing"], [:],
+                                   ["command": "turn_on", "repo_id": "Example-1"], ["command": "turn_off", "repo_id": "../other"],
+                                   ["command": "turn_on", "repo_id": "Example-1", "account": "1001", "email": "x"],
+                                   ["command": "restore", "account": "1001", "file_id": "a/b"], ["command": "unlink", "account": 5],
+                                   ["command": "make_code", "code": "AGE-SECRET-KEY-PQ-1"], ["command": "restore", "account": "1001", "file_id": "abc", "path": "x"]] {
+            precondition(drive(bad) == nil, "\(bad)")
+        }
+        precondition(drive(["command": "link"], page: setup, expected: "/setup.html") == nil)
         precondition(MenuBridge.isReportIssueURL(URL(string:"https://github.com/yogoldy/RepoHub/issues/12")!))
         // The issues list the panel links to is allowed; look-alikes and other paths are not.
         precondition(MenuBridge.isReportIssueURL(URL(string:"https://github.com/yogoldy/RepoHub/issues")!))

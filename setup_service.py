@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 
-from access_checks import probe_source
+from access_checks import access_failure, probe_source
 from backup_layout import BackupLayout, LayoutTransaction, readable_paths, folded
 from backup_policy import validate_settings
 from destination_policy import inspect_destination, require_destination
@@ -263,7 +263,10 @@ class SetupService:
             if kind == 'review':
                 self.hub.diagnostics.emit('setup_review', result='complete', repo_count=len(value['workspaces']))
         except Exception as error:
+            # An error number means that macOS answered, in words nobody should have to read.
+            coded = isinstance(error, OSError) and error.errno is not None
+            message = access_failure(error, 'setup')['detail'] if coded else str(error)
             with self.lock:
-                self.operation.update(state='failed', error=str(error), conflict=isinstance(error, FileExistsError))
+                self.operation.update(state='failed', error=message, conflict=isinstance(error, FileExistsError))
             self.hub.diagnostics.emit('setup_review' if kind == 'review' else 'setup_applied',
                                       result='failed', error_type=type(error).__name__)

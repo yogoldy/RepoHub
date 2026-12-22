@@ -36,6 +36,11 @@ import Foundation
         precondition(ProblemAlerts.pending([problem], seen: [], lastNotice: 1900, now: 2000).isEmpty)
         precondition(ProblemAlerts.pending([], seen: [], lastNotice: 0, now: 2000).isEmpty)
         precondition(ProblemAlerts.pending([["id":"bad"]], seen: [], lastNotice: 0, now: 2000).isEmpty)
-        print("20 notification-readiness/problem checks passed")
+        precondition(NoticeHistory.adding(["c"], to: ["a", "b"], keeping: []) == ["a", "b", "c"])
+        precondition(NoticeHistory.adding(["a"], to: ["a", "b"], keeping: []) == ["b", "a"], "A repeat counts as recent")
+        precondition(NoticeHistory.adding(["d"], to: ["a", "b", "c"], keeping: [], limit: 2) == ["c", "d"], "Oldest go first")
+        precondition(NoticeHistory.adding(["d"], to: ["a", "b", "c"], keeping: ["a"], limit: 2) == ["a", "d"], "Current stays")
+        precondition(BackupReadiness.currentKeys([good]) == [ready[0].key])
+        print("25 notification-readiness/problem checks passed")
     }
 }

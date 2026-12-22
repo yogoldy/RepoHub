@@ -7,7 +7,7 @@ This guide takes you from download to your first verified backup, and shows how 
 - A Mac with Apple silicon (M1 or newer) running macOS 13 or later.
 - iCloud Drive turned on (System Settings → your name → iCloud → Drive) with enough storage for your backups.
 - **Space.** A backup is one compressed archive per folder, whose size depends on how well its contents compress (its `.git`, dependencies and ignored files included). RepoHub keeps the previous archive of a folder until the new one is confirmed uploaded, so plan for about twice your total folder size during an ordinary update, on your Mac's disk and in iCloud. If uploads fall behind (you're offline, or iCloud is full), newer archives can pile up until macOS confirms one. Setup checks free space on your Mac and refuses a destination that is too full. It can't see your iCloud plan, so look at System Settings → iCloud: compare the available iCloud storage with the size of your projects and any archives still awaiting upload, and you may need a paid plan.
-- **Privacy of what is saved.** A backup contains **everything** in each folder (hidden files, ignored files and dependencies; sockets and named pipes are skipped, and other unsupported special files stop the backup), including ignored files such as `.env` files, private keys and credentials. RepoHub has no exclusion list yet, and archives are protected only by iCloud's own protection. Don't back up a folder you wouldn't want in iCloud.
+- **Privacy of what is saved.** A backup contains **everything** in each folder (hidden files, ignored files and, unless you choose to [leave them out](#leave-out-rebuildable-files), dependencies; sockets and named pipes are skipped, and other unsupported special files stop the backup), including ignored files such as `.env` files, private keys and credentials. Archives are protected only by iCloud's own protection. Don't back up a folder you wouldn't want in iCloud.
 
 ## Install
 
@@ -69,7 +69,23 @@ A card is green only with **verified contents and a macOS-confirmed upload of th
 
 **Quit stops backups.** The helper that makes backups runs as a child process managed by the installed app and finishes any in-flight backup before stopping, so quitting the app stops it, and no backups happen until you open RepoHub again or an enabled login item or launch agent starts it. Leave it running; its controls are in the menu bar, and it has no Dock icon.
 
-Useful buttons: **Back up…** and **Rescan…** in the overview, or **Back up [repo name]** and **Rescan [repo name]** in details (in a repo's expanded details they back up or rescan that repo; in the overview they let you choose repos; Rescan looks for changes without making a backup), the folder icon on a card (shows the folder in Finder), **Repository Backups** (opens your backup folder), and **Settings**.
+Useful buttons: **Back up…** and **Rescan…** in the overview, where you choose repos, or **Back up now** and **Rescan** in a repo's details, for that repo (Rescan looks for changes without making a backup), the folder icon on a card (shows the folder in Finder), **Open backup folder**, and **Settings**. **More** in a repo's details shows how and when it was checked.
+
+**Problems.** The number of problems under the headline is a button. It lists each one with its cause and what to do next.
+
+**Deleted folders.** When you delete a folder from the folder RepoHub watches, it stops counting and its last backup is kept. **Deleted folders** in the panel lists those backups, each with **Restore**. RepoHub never deletes them; remove them in Finder if you no longer need them. If a drive is disconnected or the whole watched folder is missing, RepoHub reports a problem instead.
+
+## Leave out rebuildable files
+
+Folders such as `node_modules`, `.venv` or `.build` can be made again by one command, and often take the most space. By default RepoHub saves them. To leave them out of a repo's backups, open the repo, then **More**, and turn on **Leave out rebuildable files**. The row shows what would be left out and its size. **Settings → Rebuildable files** shows the same choice for all repos.
+
+RepoHub leaves a folder out only when all of these are true: it has a well-known name (`node_modules`, `.venv`, `venv`, `.build`, `DerivedData`, `target`, `Pods` or `.next`), the project file that rebuilds it is beside it, Git ignores it, Git tracks nothing in it, it holds no `.env` file or database at its top, and no Git repository of its own (packages that Swift or Xcode downloaded don't count). Everything else is always saved, including other ignored files. A folder without Git is always saved whole.
+
+Each backup records what it left out, why, and the command that rebuilds it, also in the `index.json` file in your backup folder. Changing the choice makes a new backup. The earlier one is deleted only after the new one is verified and confirmed uploaded.
+
+## An extra copy in Google Drive
+
+Optional, and off until you turn it on: **Settings → Google Drive copies** keeps one encrypted copy of the folders you pick in your own Google Drive. See [Google Drive copies](DRIVE_COPIES.md).
 
 ## Where things are stored
 
@@ -78,9 +94,26 @@ Useful buttons: **Back up…** and **Rescan…** in the overview, or **Back up [
 
 ## Updates
 
-RepoHub checks for updates in the background and always asks before installing one. You can check yourself with **Settings → App updates → Check for Updates…**. It will not install an update while a backup is running.
+RepoHub checks for updates in the background and always asks before installing one. You can check yourself with **Settings → App updates → Check for Updates…**. It will not install an update while a backup or a restore you started is running.
 
 ## Restore a backup
+
+1. Open **Settings → Restore a folder**, or a repo's **More → Restore this backup**.
+2. Press **Restore**. RepoHub restores into a new folder in `Repo Hub Restores` in your home folder. For a deleted folder with nothing in its old place, **Put back** restores it there.
+3. When it is done, press **Show in Finder**.
+
+RepoHub downloads the archive if it is only in iCloud, checks its checksum, checks for free space, unpacks into a temporary folder and compares every file, folder and link with the backup's own record. Only then does the folder appear. If anything is wrong, or you press **Cancel**, nothing is left behind. A backup can run at the same time.
+
+- **It never replaces anything.** To use the restored files in place, move the original aside yourself first.
+- **Left-out files.** If the backup left out rebuildable files, the result names the command that brings them back, such as `npm install`. RepoHub doesn't run it.
+- **Included linked folders, linked checkouts and removed items** are separate backups with their own **Restore** button. Read the note about linked checkouts in step 4 below.
+- **Not stored in any backup:** the files' owner, Finder tags and other extended attributes, access control lists, and Finder's locked flag.
+
+### Practice restores
+
+About once a month RepoHub restores one backup into a private temporary folder, compares every file, and deletes that copy. Every repo gets a turn. It happens only on the power adapter, with enough free space and while no backup runs. **Settings → Restore a folder** shows the last result, and "from iCloud" when the archive had to be downloaded first. A failed test is reported as a problem, and the next backup of that repo replaces the damaged one. For a deleted folder, the problem goes away when you delete its backup in Finder.
+
+### Restore by hand, without RepoHub
 
 Backups are ordinary `.tar.gz` archives, so you don't need RepoHub to restore one. **Always extract into a new, empty folder, never over a folder you are still using.**
 
@@ -102,10 +135,10 @@ Backups are ordinary `.tar.gz` archives, so you don't need RepoHub to restore on
 
    ```bash
    RESTORE=~/Restored-$(date +%Y%m%d-%H%M%S)
-   mkdir "$RESTORE" && tar -xzf "<path to the archive>" -C "$RESTORE" && echo "Restored into $RESTORE"
+   mkdir "$RESTORE" && tar -xpzf "<path to the archive>" -C "$RESTORE" && echo "Restored into $RESTORE"
    ```
 
-   The folder name includes the time to the second. If that name already exists, making it fails and nothing is extracted, so pasting twice can't overwrite an earlier restore. The archive contains your folder under its own name, including `.git`, uncommitted and ignored files.
+   The folder name includes the time to the second. If that name already exists, making it fails and nothing is extracted, so pasting twice can't overwrite an earlier restore. The archive contains your folder under its own name, including `.git`, uncommitted and ignored files. If you chose to leave out rebuildable files, `index.json` lists them under `left_out` with the command that rebuilds each one. `-p` keeps the saved permissions.
 4. **Included linked folders and checkouts are separate archives.** If you chose to include one, repeat steps 1 to 3 for its own archive (its path sits in a subfolder beside the repo's archive), extracting it into its own new folder. Don't copy restored contents over live folders; if you need them in place, move the original aside first. A linked **Git checkout** (worktree) restores as files plus a `.git` pointer file that still names the **original** repository, which may be the live one on this Mac, and the original repository's record of it is not restored with the checkout. Treat a restored checkout as plain files and don't run Git commands inside it. If you need a working checkout, make a new one from your restored repository with `git worktree add` and copy the files across **without** the `.git` file (for example `rsync -a --exclude .git "$RESTORED_CHECKOUT/" "$NEW_CHECKOUT/"`), so the new checkout can't be re-pointed at live Git data.
 5. Look through the restored folder before you rely on it. Don't run its scripts or tests until you trust it. If the folder had links to places outside it, they are restored as links with the same target text. An absolute target still points at the original location, so editing through it would change those live files, and a relative one may lead somewhere unexpected from the restored folder. Check with `ls -l` before you edit anything that looks like a link.
 
@@ -118,5 +151,7 @@ Backups are ordinary `.tar.gz` archives, so you don't need RepoHub to restore on
 1. Click **Quit** in the panel.
 2. Drag **Repo Hub.app** from Applications to the Trash.
 3. Optional: remove it from System Settings → General → Login Items & Extensions, and delete `~/Library/Application Support/RepoHub` if you don't want its settings.
+
+If you linked a Google account, press **Unlink** in **Settings → Google Drive copies** first, so its sign-in leaves the Keychain and Google withdraws the access.
 
 Your backups in iCloud Drive are not touched. Delete them yourself when you no longer need them.

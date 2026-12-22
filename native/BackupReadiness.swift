@@ -13,6 +13,15 @@ enum BackupReadiness {
         return ["completed", "failed"].contains(saved ?? "") ? saved! : "not_requested"
     }
 
+    /// The archives that are current now, whether or not they were announced.
+    static func currentKeys(_ repos: [[String: Any]]) -> Set<String> {
+        Set(repos.compactMap { repo in
+            guard let backup = repo["last_backup"] as? [String: Any],
+                  let archive = backup["archive"] as? String, let hash = backup["sha256"] as? String else { return nil }
+            return archive + "|" + hash
+        })
+    }
+
     // The receipt must belong to the exact locally verified archive. Neither a
     // progress percentage nor an old archive's acknowledgement is sufficient.
     static func pendingNotifications(_ repos: [[String: Any]], seen: Set<String>) -> [ReadyBackup] {

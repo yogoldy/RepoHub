@@ -50,6 +50,10 @@ Please do not include real repo names, file paths, usernames or backup contents 
 - **Bugs and ideas:** use the app (**Settings → Help & diagnostics**) or open a GitHub issue.
 - **Security problems:** do not open a public issue. See [SECURITY.md](SECURITY.md).
 
+## Google Drive copies
+
+The tests run against a made-up Google (`tests/fake_google.py`). Never use a real account, token or Keychain item in a test. A build without `--google-client` has no Google Drive copies; to see the page, make your own desktop client in Google Cloud, or a made-up file as in `tests/test_app_package.py`.
+
 ## Releases, signing and your own build
 
 Official releases, the update feed, the update-signing key and the Apple signing identity are controlled by the official release process. The production bundle ID is constrained in code, the packager embeds the supplied feed and public key in Info.plist, and the native updater defines the official channel URLs. You can build and test the code and the Python and web parts freely. Producing your own signed, auto-updating build means replacing those identifiers, which is not documented yet. If you need that, open an issue and describe what you are trying to do.

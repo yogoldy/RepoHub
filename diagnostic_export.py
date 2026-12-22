@@ -20,6 +20,7 @@ EVENTS = EVENTS | {'setup_review', 'setup_applied', 'setup_continued', 'setup_re
 EVENTS = EVENTS | {'included_folder_archived', 'included_folder_refused', 'included_folder_failed'}
 EVENTS = EVENTS | {'outside_item_kept', 'outside_item_deleted'}
 EVENTS = EVENTS | {'helper_conflict', 'helper_parent_exited'}
+EVENTS = EVENTS | {'skip_choice', 'restore_finished', 'restore_cleanup', 'practice_restore'}
 BOOLEANS = frozenset("after_edits archive_dataless copying has_error has_backup ignored_finder_only backup_required cached needs_backup metadata_changed fresh scan_running backup_running native".split())
 ENUMS = {
     'update_phase': UPDATE_PHASES,
@@ -68,6 +69,13 @@ def allow_app_version(version):
 
 
 ENUMS['reason'] |= {'removed', 'excluded', 'keep_window_expired', 'user_removed', 'previous_destination'}
+ENUMS['reason'] |= {'turned_on', 'turned_off'}
+ENUMS['reason'] |= {'requested', 'download_failed', 'checksum_failed', 'unreadable_archive', 'contents_differ',
+                     'unsafe_entry', 'comparison_failed', 'not_enough_space', 'disk_full', 'archive_missing',
+                     'name_taken', 'io_error', 'unexpected'}
+ENUMS['stage'] |= {'practice_restore'}
+ENUMS['result'] |= {'done', 'cancelled', 'passed', 'interrupted'}
+ENUMS['mode'] |= {'original', 'new_folder', 'from_icloud', 'stored_on_this_mac'}
 ENUMS['reason'] |= {'another_copy_running', 'port_in_use', 'parent_exited'}
 FREQUENCIES = {0,15,30,60,120,240}
 DELAYS = {2,5,10,15,30}

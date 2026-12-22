@@ -19,7 +19,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.package_app import RUNTIME_MODULES, WEB_ASSETS
+from tools.package_app import NATIVE, RUNTIME_MODULES, WEB_ASSETS
 
 REGISTER = ROOT / 'docs/quality/golden-rules.json'
 
@@ -172,14 +172,14 @@ def main():
         node = shutil.which('node') or 'node'
         for file in sorted((ROOT/'web').glob('*.js')):
             command('syntax-'+file.stem,[node,'--check',str(file)])
-        for file in ['menu-status.cjs','diagnostics-client.cjs','workspace-setup.cjs','readiness.cjs']:
+        for file in ['menu-status.cjs','diagnostics-client.cjs','workspace-setup.cjs','readiness.cjs','restore-pages.cjs','drive-copies.cjs']:
             command(file.split('.')[0],[node,str(ROOT/'tests'/file)])
         if args.profile=='macos':
             if platform.system()!='Darwin':
                 raise ValueError('macOS profile requires macOS; native checks may not be silently skipped')
             command('github-workflow-syntax',[sys.executable,str(ROOT/'tools/check_workflows.py'),'--cache',str(evidence/'workflow-dependencies')])
             swift=['/usr/bin/xcrun','swiftc','-module-cache-path',str(evidence/'swift-cache'),'-target',platform.machine()+'-apple-macos13.0']
-            command('native-app-build',swift+[str(ROOT/'native'/name) for name in ['RepoHub.swift','LoginItem.swift','BackupReadiness.swift','ProblemAlerts.swift','MenuBridge.swift','GitHubConnection.swift','PackagedApplication.swift','AppUpdates.swift','MenuAppearance.swift']]+['-o',str(evidence/'RepoHub'),'-framework','AppKit','-framework','WebKit','-framework','UserNotifications'])
+            command('native-app-build',swift+[str(ROOT/'native'/name) for name in NATIVE]+['-o',str(evidence/'RepoHub'),'-framework','AppKit','-framework','WebKit','-framework','UserNotifications'])
             command('cloud-helper-build',swift+[str(ROOT/'native/CloudStatus.swift'),'-o',str(evidence/'cloud-status')])
             command('readiness-build',swift+[str(ROOT/'native/BackupReadiness.swift'),str(ROOT/'native/ProblemAlerts.swift'),str(ROOT/'tests/readiness.swift'),'-o',str(evidence/'readiness')])
             command('readiness-checks',[str(evidence/'readiness')])

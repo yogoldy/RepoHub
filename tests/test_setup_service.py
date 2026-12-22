@@ -59,6 +59,18 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(restarted.index[key], current)
         self.assertFalse(restarted.setup.status()['recovery_required'])
 
+    def test_an_error_from_macos_is_explained_in_words(self):
+        for error, words in ((PermissionError(13, 'Permission denied', '/synthetic/private'), 'Access denied'),
+                             (FileNotFoundError(2, 'No such file or directory', '/synthetic/private'), 'Folder or storage unavailable'),
+                             (ValueError('Choose at least one folder'), 'Choose at least one folder')):
+            with self.subTest(words), patch.object(self.hub.setup, 'review', side_effect=error):
+                self.hub.setup.operation = {'state': 'checking'}
+                self.hub.setup.run('review', {})
+                shown = self.hub.setup.snapshot()['error']
+                self.assertTrue(shown.startswith(words), shown)
+                self.assertNotIn('Errno', shown)
+                self.assertNotIn('/synthetic', shown)
+
     def test_destination_switch_keeps_old_archives_and_requires_new_copy(self):
         self.hub.backup(); before = copy.deepcopy(self.hub.index)
         target = self.cloud / 'New'; target.mkdir()

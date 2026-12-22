@@ -437,9 +437,9 @@ See `test_scan_publishes_completed_repo_without_refreshing_pending_repo`,
 
 ## GitHub sign-in and issue-write permission
 
-A token can authenticate as the tracker owner while issue submission returns `failed / github_access_denied`. The generic UI error did not explain that sign-in and permission to create an issue are separate checks. The receipt alone does not identify a permission change.
+A token can sign in while issue submission returns `failed / github_access_denied`. The generic UI error did not explain that sign-in and permission to create an issue are separate checks. The receipt alone does not identify a permission change.
 
-The UI identifies access denial and directs the reporter to check token validity, selected RepoHub access and Issues read/write; it does not claim that a 401/403 proves missing permissions. Draft bytes and preview identity survive rejection and explicit retry. Operational diagnostics export only the existing enumerated denial code and aliased report identity. No credential or provider error prose is exported.
+The UI identifies access denial and directs the reporter to check token validity and the `public_repo` scope; it does not claim that a 401/403 proves missing permissions. Draft bytes and preview identity survive rejection and explicit retry. Operational diagnostics export only the existing enumerated denial code and aliased report identity. No credential or provider error prose is exported.
 
 GR13 additionally requires `test_report_delivery.ReportDeliveryTests.test_sign_in_success_does_not_grant_post_permission_and_retry_keeps_draft`. GR14's existing both-surface controller regression now exercises a successful account check followed by denied submission, actionable feedback, a connection check that does not resend, and explicit retry of the same preview. Native rendering of the denial message and onboarding on a fresh installation require separate checks.
 
@@ -845,12 +845,12 @@ the gate if absent, skipped or unsuccessful.
 
 ## GR26 — Staged updates preserve Stable and package identity
 
-A single-host exception requires explicit release approval, an exact candidate
+A single-Mac exception requires explicit release approval, an exact candidate
 acceptance record and a separate exact-tag CLI flag. Default promotion still
-requires both configured host records. All checks for `pro`, GitHub qualification, the protected-main check and the
+requires both configured host records. All checks for `first`, GitHub qualification, the protected-main check and the
 archive/signature requirement remains. Public proof and notes disclose the
 exception and identify the omitted host checks. Counterexamples reject another tag,
-a missing exception, incomplete required-host checks and missing `air` results without the exception flag.
+a missing exception, incomplete required-host checks and missing `second` results without the exception flag.
 
 ### Repeatable local Dev credentials
 
@@ -1047,3 +1047,363 @@ A helper that cannot bind now probes the listener, writes `helper-conflict.json`
 - `test_helper_conflict.HelperConflictTests.test_update_watchdog_reports_another_copy_instead_of_rolling_back`
 
 **Remaining exposure:** The native alerts are compiled but not driven by an automated UI test. Conflict handling in an installed app still requires manual verification.
+
+## GR31 — A deleted folder is not a failure, and an unreachable one is not deleted
+
+A folder deleted from the monitored parent stayed active, so every scan failed on it for good. Each deleted folder added two problems and one to the total, and the panel reported many backup issues although every remaining folder was backed up.
+
+Retire a discovered folder only when its readable, unchanged parent shows that the name is absent. Keep its identity, settings and backup, list it apart from the monitored folders, and drop problems saved for it by earlier versions.
+
+Deleted folders leave the counts, problems and notifications. Their backups are never deleted automatically. A missing, moved, replaced or blocked parent, an unmounted drive or an unreadable folder removes nothing and is one problem with its own next step. A returning folder resumes its identity, and a different folder at the same path still needs review. Renaming only the letter case keeps backups running.
+
+**Regression tests:**
+
+- `test_removed_folders.RemovedFolderTests.test_deleted_folder_leaves_counts_and_problems_but_keeps_its_backup`
+- `test_removed_folders.RemovedFolderTests.test_kept_backup_of_a_deleted_folder_never_expires`
+- `test_removed_folders.RemovedFolderTests.test_upgrade_retires_problems_saved_for_already_deleted_folders`
+- `test_removed_folders.RemovedFolderTests.test_missing_parent_is_one_problem_and_removes_nothing`
+- `test_removed_folders.RemovedFolderTests.test_replaced_parent_removes_nothing`
+- `test_removed_folders.RemovedFolderTests.test_unreadable_folder_or_storage_is_never_treated_as_deleted`
+- `test_removed_folders.RemovedFolderTests.test_home_that_changes_during_discovery_removes_nothing`
+- `test_removed_folders.RemovedFolderTests.test_returning_folder_keeps_its_identity_and_a_different_one_needs_review`
+- `test_removed_folders.RemovedFolderTests.test_renaming_only_the_letter_case_keeps_backups_running`
+- `test_removed_folders.RemovedFolderTests.test_home_replaced_by_a_link_is_one_problem_and_the_helper_still_starts`
+- `test_removed_folders.RemovedFolderTests.test_blocked_home_asks_for_access_instead_of_a_drive`
+- `test_removed_folders.RemovedFolderTests.test_chosen_folders_on_one_missing_drive_are_one_problem`
+
+**Remaining exposure:** Applies to folders discovered in a monitored parent. An individually chosen folder that disappears stays a problem until the selection changes. Physical drive removal and network volumes are untested.
+
+## GR32 — One folder is at most one problem, and a problem lasts until it is solved
+
+One cause was counted several times per folder, a stopped helper counted once for every folder, and a failure vanished when another folder was backed up or the helper restarted.
+
+Choose one cause per folder in a fixed order and give it a next step. Report a shared cause once. Carry failures across partial runs and restarts until a new attempt for that folder succeeds.
+
+The problem count equals the entries the panel opens. A retry keeps the same problem instead of announcing it again. Files that change during a backup cause a quiet retry that keeps the previous backup, and a folder that cannot finish for an hour becomes a problem. An archive that does not match its files is always a failure.
+
+**Regression tests:**
+
+- `test_removed_folders.ProblemCountTests.test_each_folder_counts_once_and_the_first_cause_wins`
+- `test_removed_folders.ProblemCountTests.test_separate_folders_and_app_problems_all_stay_visible`
+- `test_removed_folders.ProblemCountTests.test_stopped_checks_are_one_problem_instead_of_one_per_folder`
+- `test_removed_folders.FailureHistoryTests.test_backing_up_another_folder_does_not_hide_a_failure`
+- `test_removed_folders.FailureHistoryTests.test_retrying_keeps_the_same_problem_instead_of_alerting_again`
+- `test_removed_folders.FailureHistoryTests.test_folder_that_never_settles_is_retried_quietly_and_then_reported`
+- `test_removed_folders.FailureHistoryTests.test_file_removed_while_archiving_is_a_retry_and_a_bad_archive_is_a_failure`
+- `test_removed_folders.FailureHistoryTests.test_failure_survives_a_crash_while_it_is_being_retried`
+- `test_removed_folders.FailureHistoryTests.test_waiting_for_files_to_settle_does_not_solve_an_earlier_failure`
+- `test_removed_folders.FailureHistoryTests.test_failure_of_the_whole_run_survives_a_restart`
+- `test_removed_folders.FailureHistoryTests.test_folder_that_settles_back_to_its_backup_is_not_reported`
+- `test_removed_folders.FailureHistoryTests.test_app_data_that_never_settles_is_reported`
+
+**Remaining exposure:** The panel list is tested against a document double and in a browser, not in the installed WebKit view.
+
+## GR33 — A second copy, a closed panel or a quit cannot harm the running helper
+
+A second helper cleared the first one's staging folder before it noticed the port was taken. A panel that closed during a request logged a crash, and quitting waited for every remaining archive.
+
+Bind the port before touching saved state. Treat a client that leaves as normal. When stopping, finish the archive in progress and start no other. Report slow Git as unknown counts, not as an unavailable folder.
+
+Only the helper that owns the port changes its state folder. Linked folder archives that were already verified are recorded even if their repo's own backup does not finish, so a retry does not repeat them. The archive in progress is finished and verified before the helper stops.
+
+**Regression tests:**
+
+- `test_helper_reliability.HelperReliabilityTests.test_second_copy_never_touches_the_running_copys_state`
+- `test_helper_reliability.HelperReliabilityTests.test_client_that_leaves_early_is_not_a_crash`
+- `test_helper_reliability.HelperReliabilityTests.test_quitting_finishes_one_archive_and_starts_no_other`
+- `test_helper_reliability.HelperReliabilityTests.test_slow_git_does_not_make_a_folder_unavailable`
+- `test_helper_reliability.HelperReliabilityTests.test_backup_finishing_during_an_upload_check_is_not_a_cleanup_failure`
+- `test_helper_reliability.HelperReliabilityTests.test_quitting_during_a_linked_folder_starts_no_further_archive`
+- `test_included_folders.IncludedFolderTests.test_folder_archive_made_before_the_repo_backup_fails_is_kept_and_not_repeated`
+- `test_included_folders.IncludedFolderTests.test_failed_repo_backup_starts_no_deletion_countdown`
+
+**Remaining exposure:** One very large archive can still delay quitting. macOS can end the app during logout; the interrupted archive is then never published.
+
+## GR34 — Doing less work never means checking less
+
+Unchanged folders were listed, unpacked and logged again on every pass. Reusing an earlier answer carelessly could show Backed up for files that were never compared.
+
+Reuse file listings and Git counts only while nothing they depend on has changed. Remember an archive's verified contents only for the exact checksum, discard a damaged list, and still hash the archive. Log and save only what changed, with a regular baseline. Read an unchanged folder about once a day, and let a scheduled backup use that answer, only while the folder's names, sizes, times and change times and the archive file are exactly as they were.
+
+Every full check reads and hashes all source files and the stored archive. An edit always ends an earlier match, also when it puts back the file's size and modified time and also after a restart. Only an answer that project files differ may be kept while a folder is being edited, and a backup always reads the newest contents of a changed folder. A requested rescan and a manual backup always read everything. The age of the last full check is shown, and an answer older than its limit is never shown as current.
+
+**Regression tests:**
+
+- `test_efficiency.EfficiencyTests.test_first_edit_after_a_match_is_compared_at_once_and_later_edits_wait`
+- `test_efficiency.EfficiencyTests.test_edited_folder_is_compared_again_once_it_settles`
+- `test_efficiency.EfficiencyTests.test_finder_only_answer_is_never_kept_after_a_real_edit`
+- `test_efficiency.EfficiencyTests.test_backup_after_a_kept_answer_copies_the_newest_contents`
+- `test_efficiency.EfficiencyTests.test_remembered_manifest_is_used_only_for_the_exact_verified_archive`
+- `test_efficiency.EfficiencyTests.test_remembered_manifest_gives_the_same_answer_and_never_hides_a_damaged_archive`
+- `test_efficiency.EfficiencyTests.test_file_edited_without_a_visible_time_change_is_found_by_hashing`
+- `test_efficiency.EfficiencyTests.test_files_disappearing_while_listing_is_a_change_not_a_missing_folder`
+- `test_efficiency.EfficiencyTests.test_git_counts_are_asked_again_when_files_change_or_get_old`
+- `test_efficiency.EfficiencyTests.test_quiet_scans_and_upload_checks_write_nothing_until_something_changes`
+- `test_efficiency.EfficiencyTests.test_uploads_are_checked_closely_only_while_they_advance`
+- `test_efficiency.EfficiencyTests.test_unchanged_status_is_logged_once_then_hourly`
+- `test_efficiency.EfficiencyTests.test_diagnostics_stay_within_their_limit_without_listing_the_folder_each_time`
+- `test_efficiency.EfficiencyTests.test_rescan_requested_during_a_quiet_check_still_reads_everything`
+- `test_efficiency.EfficiencyTests.test_answer_that_project_files_match_is_never_kept_after_an_edit`
+- `test_content_checks.CheckTimingTests.test_old_default_becomes_daily_and_a_chosen_value_is_kept`
+- `test_content_checks.CheckTimingTests.test_checks_are_spread_within_a_day_and_wait_longer_on_battery`
+- `test_content_checks.CheckTimingTests.test_one_routine_check_leaves_room_before_the_next_except_when_overdue`
+- `test_content_checks.CheckTimingTests.test_low_priority_always_ends`
+- `test_content_checks.CheckTimingTests.test_unreadable_or_incomplete_saved_answers_are_ignored`
+- `test_content_checks.ContentCheckTests.test_unchanged_folder_is_read_daily_not_every_fifteen_minutes`
+- `test_content_checks.ContentCheckTests.test_edit_that_keeps_size_and_modified_time_is_caught_by_the_next_scan`
+- `test_content_checks.ContentCheckTests.test_such_an_edit_is_backed_up_by_a_scheduled_run_without_a_scan`
+- `test_content_checks.ContentCheckTests.test_scheduled_run_reuses_a_recent_check_and_a_manual_backup_never_does`
+- `test_content_checks.ContentCheckTests.test_restart_reuses_an_answer_only_for_the_same_folder_and_archive`
+- `test_content_checks.ContentCheckTests.test_archive_replaced_while_the_app_was_closed_is_noticed`
+- `test_content_checks.ContentCheckTests.test_finished_upload_costs_one_archive_read_and_keeps_the_time_of_the_check`
+- `test_content_checks.ContentCheckTests.test_answers_of_forgotten_folders_are_not_kept`
+- `test_content_checks.ContentCheckTests.test_included_folder_gets_the_same_checks`
+
+**Remaining exposure:** Damage to a file on disk that changes no name, size, time or change time is found by the daily check, not at once. tools/efficiency_bench.py measures synthetic folders. Savings on real folders depend on their size and how often they change. Upload volume is unchanged, because a changed folder still uploads a complete archive.
+
+## GR35 — A backup leaves out only what a person chose and a project can rebuild
+
+A backup that skips files by name alone can lose the only copy of something, and a status that hides the gap lets a person rely on it.
+
+Skipping is off by default and chosen per folder. A directory is left out only when its name is well known, the file that rebuilds it is beside it, Git ignores it and tracks nothing in it, and it holds no secrets file, database or Git checkout at its top. Any failed or missing answer saves the directory. The listing, archive and comparison share one answer.
+
+The backup record and index.json name every left-out directory, the reason and the command that rebuilds it. The panel says rebuildable files are left out. Changing the choice makes a new archive, and the old one is deleted only after the new one is verified and confirmed uploaded.
+
+**Regression tests:**
+
+- `test_rebuildable.RebuildableTests.test_only_the_dependency_folder_is_suggested_with_its_size_and_command`
+- `test_rebuildable.RebuildableTests.test_every_missing_condition_keeps_the_folder`
+- `test_rebuildable.RebuildableTests.test_file_tracked_under_other_capital_letters_keeps_the_folder`
+- `test_rebuildable.RebuildableTests.test_git_that_fails_or_times_out_keeps_the_folder`
+- `test_rebuildable.RebuildableTests.test_a_repo_above_the_folder_is_never_asked`
+- `test_rebuildable.RebuildableTests.test_other_tools_need_their_own_mark`
+- `test_rebuildable.RebuildableTests.test_python_environment_that_ignores_itself_counts_as_ignored`
+- `test_rebuildable.RebuildableTests.test_workspace_package_uses_the_lock_file_above_it`
+- `test_rebuildable.RebuildableTests.test_earlier_answer_is_used_only_while_its_files_are_the_same`
+- `test_rebuildable.SkippingBackupTests.test_nothing_is_left_out_until_a_person_turns_it_on`
+- `test_rebuildable.SkippingBackupTests.test_turning_it_on_and_off_makes_a_new_archive_and_keeps_the_rule_for_the_old_one`
+- `test_rebuildable.SkippingBackupTests.test_changes_inside_a_left_out_folder_never_ask_for_a_backup`
+- `test_rebuildable.SkippingBackupTests.test_file_that_becomes_tracked_is_backed_up_again`
+- `test_rebuildable.SkippingBackupTests.test_nothing_is_published_when_the_answer_changes_during_the_archive`
+- `test_rebuildable.SkippingBackupTests.test_dependencies_installed_later_are_recorded_without_a_new_archive`
+- `test_rebuildable.SkippingBackupTests.test_unreadable_choices_make_a_complete_backup`
+- `test_rebuildable.SkippingBackupTests.test_choices_are_checked_and_revisioned`
+- `test_rebuildable.SkippingBackupTests.test_review_measures_in_the_background_and_changes_nothing`
+
+**Remaining exposure:** A person can put an own file deep inside a rebuildable directory. It is left out with the directory. The listed command rebuilds dependencies only as well as the project's own files describe them.
+
+## GR36 — A restore gives back exactly what was saved and touches nothing that exists
+
+Unpacking by hand dropped permissions, and a restore that merges, overwrites or stops halfway can damage the files a person still has.
+
+Restore into a temporary folder on the same disk, check the archive's checksum first, compare every entry afterwards, and move into place with a rename that fails if the name exists. Note each temporary folder with its file-system identity before using it. Accept only the identity of a saved backup, never a path.
+
+Permissions, times, empty folders and links come back exactly. Damage, a full disk, a cancel or a crash leaves nothing in the final place. Unsafe entries are refused. Nothing restored is run. A backup can run at the same time.
+
+**Regression tests:**
+
+- `test_restore.EngineTests.test_everything_comes_back_exactly`
+- `test_restore.EngineTests.test_documented_command_brings_permissions_back`
+- `test_restore.EngineTests.test_existing_name_is_never_touched_even_when_empty`
+- `test_restore.EngineTests.test_damaged_archive_is_refused_before_anything_is_written`
+- `test_restore.EngineTests.test_archive_with_other_contents_than_recorded_is_refused`
+- `test_restore.EngineTests.test_unsafe_entries_are_refused_and_write_nothing_outside`
+- `test_restore.EngineTests.test_cancelling_at_any_moment_leaves_nothing`
+- `test_restore.EngineTests.test_full_disk_is_said_plainly_and_cleaned_up`
+- `test_restore.EngineTests.test_restored_file_that_differs_is_noticed`
+- `test_restore.EngineTests.test_archive_replaced_while_it_is_read_cannot_be_mixed_in`
+- `test_restore.EngineTests.test_archive_only_in_icloud_is_downloaded_first`
+- `test_restore.EngineTests.test_note_stays_while_a_folder_or_its_disk_cannot_be_identified`
+- `test_restore.EngineTests.test_trouble_after_the_folder_is_in_place_is_no_failure`
+- `test_restore.EngineTests.test_very_long_names_still_get_a_date`
+- `test_restore.EngineTests.test_old_archive_without_exact_times_still_restores`
+- `test_restore.EngineTests.test_cleanup_after_a_crash_removes_only_noted_folders`
+- `test_restore.ServiceTests.test_folder_comes_back_beside_the_original`
+- `test_restore.ServiceTests.test_deleted_folder_can_return_to_its_place_and_is_backed_up_again`
+- `test_restore.ServiceTests.test_folder_that_is_back_is_never_reported_as_lost`
+- `test_restore.ServiceTests.test_restore_works_without_the_whole_repos_folder`
+- `test_restore.ServiceTests.test_requests_name_a_saved_backup_and_nothing_else`
+- `test_restore.ServiceTests.test_backup_runs_normally_during_a_restore`
+- `test_restore.ServiceTests.test_cancel_names_the_running_restore`
+- `test_restore.ServiceTests.test_left_out_folders_and_git_pointers_are_reported`
+- `test_restore.ServiceTests.test_restored_copies_are_never_monitored`
+- `test_restore.ServiceTests.test_http_routes_keep_every_check`
+
+**Remaining exposure:** Owner, extended attributes, Finder tags, access control lists and locked flags are not in the archives. The iCloud download is tested with a stand-in, not with a real evicted file.
+
+## GR37 — A practice restore proves a backup without risking it
+
+A backup nobody ever restored may turn out unusable in an emergency, and an automatic test could fill the disk or leave copies behind.
+
+About monthly, restore one backup into a private temporary folder, compare every entry and delete that copy. Never-tested backups go first. Run only on the power adapter, at low priority, with plenty of space and no backup running.
+
+A damaged archive is one problem with a next step until that backup is replaced. Trouble on this Mac is not called damage. The archive is never changed, deleted or evicted. After a crash only noted temporary folders are removed.
+
+**Regression tests:**
+
+- `test_restore.PracticeTests.test_every_backup_gets_a_turn_about_monthly_and_changes_nothing`
+- `test_restore.PracticeTests.test_it_waits_for_power_space_backups_and_a_quiet_start`
+- `test_restore.PracticeTests.test_a_backup_or_a_restore_interrupts_it_and_leaves_no_copy`
+- `test_restore.PracticeTests.test_backup_only_in_icloud_goes_first_and_is_said`
+- `test_restore.PracticeTests.test_damaged_backup_is_one_problem_until_it_is_replaced`
+- `test_restore.PracticeTests.test_damaged_backup_does_not_keep_the_others_waiting`
+- `test_restore.PracticeTests.test_backup_that_is_always_interrupted_does_not_keep_the_others_waiting`
+- `test_restore.PracticeTests.test_unplugging_the_power_adapter_stops_it`
+- `test_restore.PracticeTests.test_backup_that_cannot_be_restored_is_not_called_good_and_is_replaced`
+- `test_restore.PracticeTests.test_odd_saved_data_never_stops_the_app`
+- `test_restore.PracticeTests.test_trouble_on_this_mac_is_not_called_a_damaged_backup`
+- `test_restore.PracticeTests.test_crash_midway_is_cleaned_up_at_the_next_start`
+- `test_restore.PracticeTests.test_its_history_survives_a_restart_and_its_events_can_be_shared`
+
+**Remaining exposure:** One backup is tested each month, so with many folders a full round takes years. A damaged archive is normally found sooner, by the daily checksum check.
+
+## GR38 — A first backup that keeps failing does not repeat finished work
+
+Included outside folders were archived again on every attempt while their repo had never been backed up, because there was no record to keep them in.
+
+Keep the verified archives of a first attempt in first-attempts.json and give them to the next attempt. Remove them from there when the repo's backup succeeds.
+
+A repo without a complete backup is never listed as backed up. Its included folders are archived once while they are unchanged, also after a restart.
+
+**Regression tests:**
+
+- `test_included_folders.IncludedFolderTests.test_folder_archive_is_not_repeated_while_the_very_first_backup_keeps_failing`
+- `test_included_folders.IncludedFolderTests.test_folder_archive_made_before_the_repo_backup_fails_is_kept_and_not_repeated`
+
+**Remaining exposure:** If the choice to include a folder is withdrawn before the first backup succeeds, its archive stays in the backup folder.
+
+## GR39 — A Google Drive copy is deleted only for a confirmed reason
+
+Replacing the one copy in Drive, a damaged upload, a restart or an unclear answer could delete the only good copy or a file that is not ours.
+
+Keep the earlier copy on a replaced list until Google confirms the new file by its ID, marker, size and SHA-256. Read the current copy again in the same run before deleting, and delete only a recorded ID whose marker and contents are unchanged.
+
+A good copy is never deleted first. Unknown, changed or unrecorded files, folders and records of another Mac are never deleted.
+
+**Regression tests:**
+
+- `test_drive_copies.DriveCopyTests.test_the_old_copy_is_deleted_only_after_the_new_one_is_confirmed`
+- `test_drive_copies.DriveCopyTests.test_a_damaged_upload_is_removed_and_never_replaces_the_good_copy`
+- `test_drive_copies.DriveCopyTests.test_a_missing_checksum_is_not_a_confirmation`
+- `test_drive_copies.DriveCopyTests.test_replaced_copies_stay_while_the_new_one_is_gone_or_unusable`
+- `test_drive_copies.DriveCopyTests.test_only_a_recorded_unchanged_file_with_our_marker_is_deleted`
+- `test_drive_copies.DriveCopyTests.test_unknown_files_and_folders_are_never_deleted`
+- `test_drive_copies.DriveCopyTests.test_without_room_for_both_the_old_copy_stays`
+- `test_drive_copies.DriveCopyTests.test_records_copied_to_another_mac_never_delete_the_first_macs_copy`
+- `test_drive_copies.DriveCopyTests.test_unreadable_records_stop_everything`
+- `test_drive_copies.DriveCopyTests.test_an_account_linked_before_there_is_a_recovery_code_is_no_damage`
+- `test_drive_copies.DriveCopyTests.test_after_a_move_the_earlier_copy_is_deleted_only_once_the_new_one_is_confirmed`
+- `test_drive_copies.DriveCopyTests.test_after_a_move_the_earlier_copy_stays_while_the_new_one_is_gone_or_unusable`
+- `test_drive_copies.DriveCopyTests.test_an_older_copy_in_the_new_account_never_costs_the_newer_one`
+- `test_drive_copies.DriveCopyTests.test_changing_back_keeps_the_copy_and_turning_off_deletes_every_one`
+- `test_drive_copies.DriveCopyTests.test_a_failed_deletion_after_a_move_is_only_repeated_while_the_new_copy_is_proven`
+- `test_drive_copies.DriveCopyTests.test_unlinking_the_new_account_leaves_the_earlier_copy`
+- `test_drive_copies.DriveCopyTests.test_changing_back_after_a_failed_deletion_keeps_the_earlier_copy`
+- `test_drive_copies.DriveCopyTests.test_changing_back_after_a_deletion_with_a_lost_answer_makes_a_new_copy_at_once`
+- `test_drive_copies.DriveCopyTests.test_turning_off_after_a_move_keeps_the_copy_of_a_part_that_is_gone`
+- `test_drive_copies.DriveCopyTests.test_one_part_that_was_not_copied_again_keeps_its_earlier_copy`
+- `test_drive_restore.WorkerTests.test_deleting_is_limited_to_the_chosen_account_folder_and_copy`
+- `test_drive_copies.DriveCopyTests.test_a_copy_of_an_unusable_archive_never_replaces_the_good_one_even_after_a_new_backup`
+- `test_drive_copies.DriveCopyTests.test_nothing_is_deleted_while_the_list_of_unusable_archives_cant_be_read`
+- `test_drive_copies.DriveCopyTests.test_an_incomplete_answer_changes_and_deletes_nothing`
+- `test_drive_restore.WorkerTests.test_a_part_that_is_gone_from_this_mac_keeps_its_copy_when_the_folder_is_turned_off`
+- `test_drive_restore.WorkerTests.test_a_copy_in_use_is_never_deleted_from_an_older_list`
+- `test_drive_restore.WorkerTests.test_choosing_to_keep_withdraws_a_deletion_that_did_not_finish`
+- `test_restore.PracticeTests.test_backup_that_cannot_be_restored_is_not_called_good_and_is_replaced`
+
+**Remaining exposure:** Tests use a made-up Google. The real service is tried by a person before a release. Drive events are not part of the diagnostic log, which only shows the iCloud backup that a copy starts from.
+
+## GR40 — An uncertain upload never becomes two copies or none
+
+A lost answer, an expired session, sleep or a crash leaves it unclear whether Google has the file.
+
+Save the file ID that Google issued before uploading and use it for every attempt. After any unclear answer, look for that ID first. Finish a pending upload before starting a newer one.
+
+Every interruption ends in exactly one confirmed copy, and the earlier copy stays until then.
+
+**Regression tests:**
+
+- `test_drive_copies.DriveCopyTests.test_every_lost_answer_ends_in_exactly_one_copy`
+- `test_drive_copies.DriveCopyTests.test_a_lost_last_answer_is_looked_up_before_anything_is_sent_again`
+- `test_drive_copies.DriveCopyTests.test_an_interrupted_upload_continues_where_google_stopped`
+- `test_drive_copies.DriveCopyTests.test_an_expired_session_starts_again_with_the_same_id`
+- `test_drive_copies.DriveCopyTests.test_a_crash_at_any_saved_step_never_loses_or_doubles_a_copy`
+- `test_drive_restore.WorkerTests.test_two_workers_never_run_at_once`
+
+**Remaining exposure:** If Google hides earlier files after access was withdrawn and given again, a leftover encrypted file can stay in Drive.
+
+## GR41 — A folder only goes to the account chosen for it
+
+With two linked accounts, a changed sign-in could send a folder to the wrong account.
+
+Record Google's fixed account identity when linking, ask for it with every new access token before any other request, and compare it with the account the folder names.
+
+Another account stops the job before anything is sent, restored or deleted. There is no default account.
+
+**Regression tests:**
+
+- `test_drive_copies.DriveCopyTests.test_another_signed_in_account_stops_everything`
+- `test_drive_copies.DriveCopyTests.test_the_account_is_checked_for_every_new_token_before_it_is_used`
+- `test_drive_copies.DriveCopyTests.test_choosing_another_account_keeps_the_copy_in_the_first_one`
+- `test_drive_restore.DriveRestoreTests.test_another_account_is_never_used_for_a_restore`
+- `test_drive_native.NativeDriveTests.test_sign_in_recovery_code_choices_restore_and_unlinking`
+
+**Remaining exposure:** The person still has to recognize the address in the confirmation.
+
+## GR42 — A Google Drive copy is encrypted, complete and can be opened by hand
+
+A copy could leave the Mac unencrypted, use a key nobody has, hold an archive that can't be restored, or come with instructions that don't work. In a terminal, age needs Control-D twice; a test through a pipe did not show that.
+
+Encrypt the verified archive as a stream with the public key whose recovery code was pasted back and tested. Compare the archive's checksum while reading it. Type the written steps into a real terminal in a test.
+
+No unencrypted temporary file exists, an untested key or an unusable archive is refused, and a copy opens with only age and tar.
+
+**Regression tests:**
+
+- `test_drive_copies.DriveCopyTests.test_no_unencrypted_file_is_written_while_encrypting`
+- `test_drive_copies.DriveCopyTests.test_a_public_key_that_was_not_tested_is_refused`
+- `test_drive_copies.DriveCopyTests.test_an_unusable_or_altered_archive_is_never_copied`
+- `test_drive_copies.DriveCopyTests.test_a_new_code_makes_a_new_copy_and_old_ones_are_labelled_until_then`
+- `test_drive_restore.DriveRestoreTests.test_a_new_mac_finds_opens_and_checks_a_copy_without_any_record`
+- `test_drive_restore.DriveRestoreTests.test_a_changed_missing_or_foreign_file_is_not_restored`
+- `test_drive_restore.DriveRestoreTests.test_the_copy_opens_with_only_age_and_tar`
+- `test_drive_restore.DriveRestoreTests.test_the_note_works_when_typed_in_terminal`
+- `test_drive_restore.WorkerTests.test_an_interrupted_restore_drops_the_unencrypted_archive_first_and_is_cleaned_later`
+
+**Remaining exposure:** A lost recovery code can't be replaced for copies that already exist.
+
+## GR43 — The Google sign-in and the recovery code stay where they belong
+
+A token or code could end up in a file, a log, a page, a process argument or a request to another address.
+
+Keep the sign-in in the Keychain and the code in memory. Pass both only through pipes, refuse redirects and foreign upload addresses, and report failures by their kind only.
+
+No saved file, page state or worker message holds a sign-in or a recovery code, and a token goes only to Google.
+
+**Regression tests:**
+
+- `test_drive_copies.DriveCopyTests.test_saved_files_are_private_and_hold_no_token_or_code`
+- `test_drive_restore.WorkerTests.test_the_worker_never_repeats_a_secret`
+- `test_drive_restore.WorkerTests.test_an_unexpected_failure_is_reported_by_its_kind_only`
+- `test_drive_restore.ClientTests.test_a_redirect_is_never_followed_with_the_token`
+- `test_drive_restore.ClientTests.test_an_upload_address_outside_google_is_refused`
+- `test_drive_native.NativeDriveTests.test_sign_in_recovery_code_choices_restore_and_unlinking`
+
+**Remaining exposure:** A process that already runs as this user can read the folders themselves, and memory can't be reliably erased.
+
+## GR44 — A new Mac with nothing set up gets plain answers
+
+Apple's placeholder for Git opens an install dialog every time it runs, and setup showed raw error numbers when iCloud Drive was off or a folder was blocked.
+
+Ask xcode-select, which opens no dialog, before running Git, and remember the answer for ten minutes. Turn an error number from macOS into words before setup shows it.
+
+Backups work without Git, which only adds branch and change counts. No placeholder is started, and setup says what to do next.
+
+**Regression tests:**
+
+- `test_git_discovery.DiscoveryTests.test_a_mac_without_developer_tools_is_never_asked_to_install_them`
+- `test_git_discovery.DiscoveryTests.test_tools_that_are_installed_later_are_found_again`
+- `test_destination_policy.DestinationTests.test_a_mac_without_icloud_drive_is_told_how_to_turn_it_on`
+- `test_setup_service.SetupTests.test_an_error_from_macos_is_explained_in_words`
+
+**Remaining exposure:** The missing tools and the missing iCloud Drive are simulated. Neither was tried on a Mac that was just erased.

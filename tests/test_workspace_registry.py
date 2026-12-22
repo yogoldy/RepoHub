@@ -93,8 +93,9 @@ class WorkspaceTests(unittest.TestCase):
         self.hub.backup();key=workspace_id('Example');before=copy.deepcopy(self.hub.index[key])
         self.repo.rename(self.base/'moved')
         self.hub.scan(force=True)
-        self.assertIn('error',self.hub.status['repos'][0])
-        self.hub.backup(keys=[key])
+        self.assertEqual(self.hub.status['repos'],[])
+        self.assertEqual(self.hub.status['removed'],[{'id':key,'name':'Example'}])
+        self.hub.backup()
         self.assertEqual(self.hub.index[key],before)
         self.assertTrue(Path(before['archive']).exists())
 
@@ -105,8 +106,9 @@ class WorkspaceTests(unittest.TestCase):
         self.repo.rename(self.base / 'moved')
         status = self.hub.workspace_status()
         source = {'mode': 'home', 'home': str(self.home.resolve())}
+        # A folder deleted from the readable home already left the selection on its own.
+        self.assertFalse(next(row for row in status['configuration']['workspaces'] if row['id'] == key)['active'])
         review = self.hub.registry.review(source, status['revision'])
-        self.assertIn(key, [row['id'] for row in review['removed']])
         self.hub.registry.save(source, status['revision'], review['review'])
         self.assertNotIn(key, self.hub.repositories())
         self.assertEqual(self.hub.index[key], before)
@@ -119,7 +121,7 @@ class WorkspaceTests(unittest.TestCase):
         repos=self.hub.repositories();self.assertIn(new,repos.values());self.assertEqual(len(repos),2)
         self.assertEqual(repos[workspace_id('New')],new)
         key=next(k for k,v in repos.items() if v==new);new.rename(self.base/'gone')
-        self.assertIn(key,self.hub.repositories())
+        self.assertNotIn(key,self.hub.repositories())
         (self.base/'gone').rename(new);self.assertEqual(self.hub.repositories()[key],new)
 
     def test_deduplicated_alias_and_retargeted_source_never_change_identity(self):

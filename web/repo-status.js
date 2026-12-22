@@ -132,7 +132,7 @@
       default:
         category = 'upload_unconfirmed'; label = 'Upload status unavailable';
         headline = 'RepoHub can’t read the upload status.';
-        detail = 'RepoHub cannot confirm that the current archive uploaded. See technical details for the available verification evidence.';
+        detail = 'RepoHub cannot confirm that the current archive uploaded. Open More for the available evidence.';
     }
     // A Finder-only exception remains recorded as a different comparison. It can
     // use the normal green display only after view() establishes fresh verification
@@ -182,6 +182,32 @@
   function menuBar(status, mode = 'pending') {
     return summarizeMenuBar((status.repos || []).map(repo => present(repo, status.backup)),
       mode, status.backup, status.data_cloud);
+  }
+
+  function duration(minutes) {
+    const hours = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    return [hours ? hours + ' hr' : '', rest || !hours ? rest + ' min' : ''].filter(Boolean).join(' ');
+  }
+
+  // One line that says how the saved backup relates to the files right now. An old
+  // date is good news when nothing changed since, so the two are said together.
+  function backupLine(repo, state, timing, now = Date.now()) {
+    const location = timing.receipt.location_state;
+    if (location === 'none') return 'No backup yet';
+    const created = Date.parse(timing.receipt.created_at || '');
+    if (!['cloud_confirmed', 'local'].includes(location) || !Number.isFinite(created)) return '';
+    const date = new Date(created).toLocaleString(undefined, {
+      month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+      ...(new Date(created).getFullYear() === new Date(now).getFullYear() ? {} : {year: 'numeric'}),
+    });
+    if (state.ready) {
+      const checked = Math.floor((now - Date.parse(repo.verification?.checked_at || '')) / 60000);
+      return (finderOnly(repo) ? 'Only Finder view settings changed since ' : 'No changes since ') + date + (Number.isFinite(checked) && checked >= 0
+        ? ' · Checked ' + (checked ? duration(checked) + ' ago' : 'just now') : '')
+        + (repo.last_backup?.left_out?.length ? ' · Without rebuildable files' : '');
+    }
+    return 'Last backup ' + date + (location === 'cloud_confirmed' ? ' · In iCloud' : ' · On this Mac');
   }
 
   function timing(repo, backup = {}, freshness = 'current') {
@@ -239,25 +265,26 @@
     if (['cloud_confirmed', 'local'].includes(receipt.location_state)
         && receipt.created_at && Number.isFinite(Date.parse(receipt.created_at))) {
       locationLabel = receipt.location_state === 'cloud_confirmed' ? 'iCloud' : 'This Mac';
-      createdLabel = new Intl.DateTimeFormat('en-US', {
+      createdLabel = new Intl.DateTimeFormat(undefined, {
         month: 'numeric', day: 'numeric', year: '2-digit',
-        hour: 'numeric', minute: '2-digit', hour12: true,
+        hour: 'numeric', minute: '2-digit',
       }).format(new Date(receipt.created_at)).replace(/,\s*/g, ' ')
         .replace(/\s+(AM|PM)$/, (_, period) => period.toLowerCase());
     }
     const nextLabels = {
-      due: 'Next scheduled check: due now.',
-      busy: 'Check due · waiting for current backup.',
-      manual: 'Next backup: manual only.',
-      awaiting_edits: 'Next backup: after edits settle.',
-      blocked: 'Next backup: source needs attention.',
-      creating: 'Backup in progress.',
-      unavailable: 'Next check time unavailable.',
+      due: 'Next check due now',
+      busy: 'Waiting for the current backup',
+      manual: 'Manual backups only',
+      awaiting_edits: 'Next backup after edits settle',
+      blocked: 'Backups paused for this folder',
+      creating: 'Backup in progress',
+      unavailable: 'Next check time unavailable',
     };
     let nextLine = nextLabels[receipt.schedule_state] || nextLabels.unavailable;
     if (receipt.schedule_state === 'scheduled' && receipt.due_at && Number.isFinite(Date.parse(receipt.due_at))) {
-      nextLine = 'Next scheduled check due: ' + formatDate(receipt.due_at);
-      if (receipt.remaining_minutes !== null) nextLine += ' · in ' + receipt.remaining_minutes + ' min';
+      nextLine = (receipt.inclusion_state === 'none' ? 'Next check ' : 'Next backup ')
+        + (receipt.remaining_minutes === null ? formatDate(receipt.due_at)
+          : 'in ' + duration(receipt.remaining_minutes));
     }
     const inclusionLabels = {
       none: '', confirmed_changes: 'The next backup will include the confirmed changes.',
@@ -288,7 +315,7 @@
         // A different day needs a date; today's card can stay short.
         timeLabel = new Intl.DateTimeFormat(undefined, {
           ...(sameDay ? {} : {month: 'short', day: 'numeric'}),
-          hour: 'numeric', minute: '2-digit', hour12: true,
+          hour: 'numeric', minute: '2-digit',
         }).format(due).replace(/\s*(AM|PM)$/, (_, period) => period.toLowerCase());
       } else if (state === 'due') {
         label = kind === 'backup' ? 'Backup due now' : 'Check due now';
@@ -298,7 +325,7 @@
     }
     const labels = {
       busy: 'Waiting for current backup', manual: 'Manual only',
-      awaiting_edits: 'After edits settle', blocked: 'Needs attention',
+      awaiting_edits: 'After edits settle', blocked: 'Backups paused',
       creating: 'Creating backup', unavailable: 'Time unavailable',
     };
     if (!label) label = labels[kind] || labels.unavailable;
@@ -383,7 +410,7 @@
         note: 'This can happen after sleep while checks catch up. Wait for the next refresh or choose Rescan now. If it persists, open Technical details or Report this status. A normal backup schedule does not cause this status.'},
       {category: 'failure', icon: 'error', title: 'Needs attention — failure',
         explanation: 'A backup or related operation failed. The repo’s expanded view shows the available error.',
-        note: 'Open Technical details or use Retry check now when offered. Report this status lets you review a report; nothing is sent until you choose Send.'}
+        note: 'Open More for the details, or use Retry check now when offered. Reports are sent only when you choose Send.'}
     ];
     return groups.map(group => `<section class="status-guide-item" data-category="${group.category}">
       <div class="guide-heading"><span class="guide-symbol" aria-hidden="true">${icon(group.icon)}</span>
@@ -393,5 +420,5 @@
       ${group.explanation ? `<p>${group.explanation}</p>` : ''}
       ${group.note ? `<p class="guide-note">${group.note}</p>` : ''}</section>`).join('');
   }
-  const policy={view,present,menuBar,summarizeMenuBar,timing,compactTiming,describeSchedule,categoryIcon,icon,legend,finderOnly,currentEvidence,version:'status-clarity-7'};if(typeof module==='object'&&module.exports)module.exports=policy;else root.RepoStatus=policy;
+  const policy={view,present,menuBar,summarizeMenuBar,timing,compactTiming,backupLine,describeSchedule,categoryIcon,icon,legend,finderOnly,currentEvidence,version:'status-clarity-7'};if(typeof module==='object'&&module.exports)module.exports=policy;else root.RepoStatus=policy;
 })(typeof globalThis==='object'?globalThis:this);

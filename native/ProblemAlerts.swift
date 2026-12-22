@@ -11,3 +11,19 @@ enum ProblemAlerts {
         }
     }
 }
+
+/// What was already announced, oldest first. The list is kept short instead of growing for as long
+/// as the app is used. Entries that could still be announced again are never dropped.
+enum NoticeHistory {
+    static func adding(_ new: [String], to saved: [String], keeping current: Set<String>,
+                       limit: Int = 2000) -> [String] {
+        let added = Set(new)
+        let all = saved.filter { !added.contains($0) } + new
+        var surplus = max(0, all.count - limit)
+        return all.filter { key in
+            guard surplus > 0, !current.contains(key) else { return true }
+            surplus -= 1
+            return false
+        }
+    }
+}

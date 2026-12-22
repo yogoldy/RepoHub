@@ -12,6 +12,7 @@ DEV_CHECKS = (
     'test_selected_actions.py', 'test_rescan.py',
     'test_policy_health.py', 'test_workspace_registry.py',
     'test_helper_conflict.py',
+    'test_drive_copies.py', 'test_drive_restore.py',
 )
 ACCEPTANCE_CASES = {'permissions', 'configuration', 'install_update', 'backup', 'channels'}
 
@@ -105,27 +106,27 @@ def require_full_gate(gate, revision):
         raise ValueError('complete_executed_macos_gate_required')
 
 
-def require_acceptance(value, receipt, pro_only_exception=None):
+def require_acceptance(value, receipt, one_mac_exception=None):
     validate_channel_receipt(receipt)
     if (not isinstance(value, dict) or value.get('schema') != 1
             or value.get('source_revision') != receipt['source_revision']
             or value.get('build') != receipt['build']
             or value.get('archive_sha256') != receipt['archive_sha256']):
         raise ValueError('exact_package_native_acceptance_required')
-    scope = 'pro_and_air'
-    required_hosts = ('pro', 'air')
-    if pro_only_exception is not None:
-        expected = {'kind': 'pro_only_once', 'tag': receipt['tag']}
-        if pro_only_exception != receipt['tag'] or value.get('exception') != expected:
-            raise ValueError('explicit_exact_release_pro_only_exception_required')
-        scope = 'pro_only_exception'
-        required_hosts = ('pro',)
+    scope = 'both_macs'
+    required_hosts = ('first', 'second')
+    if one_mac_exception is not None:
+        expected = {'kind': 'one_mac_once', 'tag': receipt['tag']}
+        if one_mac_exception != receipt['tag'] or value.get('exception') != expected:
+            raise ValueError('explicit_exact_release_one_mac_exception_required')
+        scope = 'one_mac_exception'
+        required_hosts = ('first',)
     for host in required_hosts:
         hosts = value.get('hosts')
         if not isinstance(hosts, dict):
             raise ValueError('both_macs_native_acceptance_required')
         results = hosts.get(host, {})
-        required = ACCEPTANCE_CASES | ({'onboarding'} if host == 'air' else set())
+        required = ACCEPTANCE_CASES | ({'onboarding'} if host == 'second' else set())
         if (not isinstance(results, dict) or not required.issubset(results)
                 or any(results[key] != 'passed' for key in required)):
             raise ValueError('both_macs_native_acceptance_required')

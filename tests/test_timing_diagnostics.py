@@ -1,6 +1,7 @@
 """Selected secondary lines are checked without exporting exact dates."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import subprocess
@@ -100,7 +101,7 @@ class TimingDiagnosticTests(unittest.TestCase):
                 self.assertEqual(actual['receipt'], timing_receipt(facts, freshness))
                 if freshness != 'current':
                     self.assertNotIn('confirmed in iCloud', actual['lastLine'])
-                    self.assertEqual(actual['nextLine'], 'Next check time unavailable.')
+                    self.assertEqual(actual['nextLine'], 'Next check time unavailable')
                 if repo['backup_location']['state'] == 'cloud_confirmed' and freshness == 'current':
                     self.assertIn('Created', actual['lastLine'])
                     self.assertNotIn('uploaded at', actual['lastLine'])
@@ -119,7 +120,7 @@ class TimingDiagnosticTests(unittest.TestCase):
                 repo['backup_location']['state'] = state
                 script = "const p=require('./web/repo-status.js');const r=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(JSON.stringify(p.timing(r.repo,{},r.freshness)));"
                 actual = json.loads(subprocess.check_output(
-                    ['node', '-e', script], cwd=root, text=True,
+                    ['node', '-e', script], cwd=root, text=True, env={**os.environ, 'LC_ALL': 'en_US.UTF-8'},
                     input=json.dumps({'repo': repo, 'freshness': freshness}),
                 ))
                 self.assertEqual(actual['locationLabel'], expected)
@@ -136,6 +137,14 @@ class TimingDiagnosticTests(unittest.TestCase):
         ))
         self.assertEqual(actual['locationLabel'], 'Unavailable')
         self.assertEqual(actual['createdLabel'], 'Unavailable')
+
+    def test_dates_follow_the_macs_own_region(self):
+        root = Path(__file__).resolve().parents[1]
+        script = ("const p=require('./web/repo-status.js');const r=JSON.parse(require('fs').readFileSync(0,'utf8'));"
+                  "console.log(p.timing(r,{},'current').createdLabel)")
+        shown = subprocess.check_output(['node', '-e', script], cwd=root, text=True, input=json.dumps(self.repo),
+                                        env={**os.environ, 'LC_ALL': 'en_GB.UTF-8', 'TZ': 'UTC'})
+        self.assertEqual(shown.strip(), '16/10/26 18:00')
 
     def test_new_exports_are_bounded_and_exclude_private_calendar_evidence(self):
         self.evidence.presentation(self.payload())

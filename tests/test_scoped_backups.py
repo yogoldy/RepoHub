@@ -63,7 +63,7 @@ console.log(JSON.stringify({repo:p.present(s.repo,s.backup),
         root = self.repos['Changed'].resolve()
         saved = copy.deepcopy(self.hub.index[key])
         digest = sha256(saved['archive'])
-        def changing(current_root, current):
+        def changing(current_root, current, *_):
             if current_root == root:
                 raise SourceChanged('private fixture is changing')
             return verify_current(current_root, current)
@@ -140,7 +140,7 @@ console.log(JSON.stringify({repo:p.present(s.repo,s.backup),
     def test_source_change_deferral_does_not_hide_real_failure_after_rescan(self):
         changing_key = workspace_id('Changed')
         failing_key = workspace_id('Unchanged')
-        def outcomes(root, current):
+        def outcomes(root, current, *_):
             if root == self.repos['Changed'].resolve():
                 raise SourceChanged('unstable fixture')
             if root == self.repos['Unchanged'].resolve():
@@ -246,9 +246,10 @@ console.log(JSON.stringify({repo:p.present(s.repo,s.backup),
     def test_unavailable_archive_is_reported_without_replacement_and_recovery_reuses_it(self):
         from repohub import verify_current
         root=self.repos['Unchanged'].resolve();key=workspace_id('Unchanged');original=self.archive('Unchanged')
-        def unavailable(current_root, current):
+        def unavailable(current_root, current, *_):
             if current_root==root:raise OSError(errno.ETIMEDOUT, 'private fixture error, never log prose')
             return verify_current(current_root,current)
+        self.hub.verifications.clear()  # No earlier answer, so a scheduled run has to read the archive.
         with patch('repohub.verify_current',side_effect=unavailable):
             self.hub.backup(keys=[key],reason='scheduled')
         self.assertEqual(self.archive('Unchanged'),original)
@@ -269,7 +270,7 @@ console.log(JSON.stringify({repo:p.present(s.repo,s.backup),
         from repohub import verify_current
         root=self.repos['Changed'].resolve();key=workspace_id('Changed');original=self.archive('Changed')
         (root/'work').write_text('a real edit while the old backup is unavailable')
-        def unavailable(current_root,current):
+        def unavailable(current_root,current, *_):
             if current_root==root:raise PermissionError(errno.EACCES,'fixture unavailable')
             return verify_current(current_root,current)
         with patch('repohub.verify_current',side_effect=unavailable):

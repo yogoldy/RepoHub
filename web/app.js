@@ -11,7 +11,7 @@ async function load(){if(loading)return;loading=true;try{
   observedState=await api('/api/status');clientFreshness='current';state=observedState;lastResponseAt=Date.now();
   $('#backup').disabled=state.backup.running;
   $('#backup').textContent=state.backup.running?'Backing up…':'Back up now';
-  $('#footer').textContent=`Live upload status · Checked ${when(state.cloud_checked_at)} · Updates about every ${state.cloud_poll_seconds||5} seconds. Hash verification every 15 minutes or on Refresh.`;
+  $('#footer').textContent=`Live upload status · Checked ${when(state.cloud_checked_at)} · Updates about every ${state.cloud_poll_seconds||5} seconds. Unchanged folders are fully compared about once a day or on Refresh.`;
   $('#footer').textContent+=' '+scheduleLabel(state);
   const notifications=state.notifications||{};
   $('#footer').textContent+=' Notifications: '+(notifications.enabled===false?'off':notifications.permission==='allowed'?'on':notifications.permission==='denied'?'allow Repo Hub in System Settings → Notifications':notifications.permission==='waiting'?'waiting for macOS permission':'checking permission')+'.';
@@ -25,7 +25,7 @@ async function load(){if(loading)return;loading=true;try{
   else message('');
   render();
 }catch(e){markUnreachable('Could not reach the local helper: '+e.message,e.name==='AbortError'?'response_timeout':'request_failed');}finally{loading=false;}}
-function backupIssue(repo){return repo.error || repo.verification?.error || state.backup.errors?.find(e=>e.repo===repo.name)?.error;}
+function backupIssue(repo){return repo.error || repo.verification?.error || state.backup.errors?.find(e=>'repo_id' in e?e.repo_id===repo.id:e.repo===repo.name)?.error;}
 function matchLabel(repo){if(repo.health?.fresh!==true)return 'Status outdated';return backupIssue(repo)?'Backup issue':repo.needs_backup?(repo.last_backup?'Needs backup':'First backup pending'):repo.verification?.state==='matched'?'Hashes verified':'Verifying hashes';}
 const uploadLabel=r=>r.health?.fresh!==true?'Waiting for fresh checks':({uploaded:'iCloud upload confirmed',uploading:'Uploading to iCloud',pending:'Waiting for iCloud',error:'Upload not confirmed · issue reported',unknown:'iCloud status unknown'}[r.cloud?.state]||'iCloud status unknown');
 function progressView(repo){

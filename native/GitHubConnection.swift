@@ -8,7 +8,7 @@ enum GitHubConnection {
     static func configure() {
         let alert = NSAlert()
         alert.messageText = "Connect GitHub reporting"
-        alert.informativeText = "For the tracker owner, use a fine-grained token for yogoldy/RepoHub with Issues: read and write. Other accounts currently need a classic token with public_repo scope, which grants broader public-repository access. Paste it here. It stays in your Mac’s Keychain and is never passed to the HTML view. GitHub will show your account as the report author."
+        alert.informativeText = "Reports become public issues on GitHub, under your own account. Create a classic token with the public_repo scope and paste it here. GitHub lets such a token write to all your public repositories. It stays in your Mac’s Keychain."
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
         field.placeholderString = "GitHub token"
         alert.accessoryView = field
