@@ -31,6 +31,11 @@ assert.match(text(model.list(mixed, false)), /^A Restored Show in Finder No long
 assert.match(model.list(mixed, true), /class="indented list-rows">[\s\S]*Old/);
 assert.deepEqual(model.main(mixed), {action: 'setup', label: 'Set up backups'}, 'Folders nobody backs up any more are not waited for');
 assert.deepEqual(model.main([backup('A', {state: 'failed'}), backup('B')]), {action: 'restore_all', label: 'Restore all'});
+assert.deepEqual(model.main([backup('A', {state: 'failed'}), backup('B', {state: 'done'}), backup('C')]), {action: 'restore_all', label: 'Restore all'});
+const damaged = [backup('A', {state: 'failed', error: 'Damaged'}), backup('B', {state: 'done'})];
+assert.deepEqual(model.main(damaged), {action: 'setup', label: 'Set up backups'}, 'One damaged backup does not keep a new Mac from being set up');
+assert.match(text(model.list(damaged, false)), /A Damaged Try again/);
+assert.deepEqual(model.main([backup('A', {state: 'failed'})]), {action: 'restore_all', label: 'Restore all'}, 'Nothing came back, such as after a wrong code');
 
 assert.match(text(model.list(mixed, false, false, 7)), /Not found in this folder 7 backups$/);
 

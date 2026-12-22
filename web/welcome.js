@@ -99,11 +99,15 @@
       + (missing ? row('Not found in this folder', count(missing, 'backup')) : '');
   }
 
-  /** What the one main button does: everything that isn't back yet, then setting up. */
+  /**
+   * What the one main button does: everything that wasn't tried yet, then setting up.
+   * A folder that failed keeps its own Try again, so one damaged backup doesn't keep anyone from setting up.
+   */
   function main(backups) {
-    const wanted = backups.filter(backup => backup.active);
+    const states = backups.filter(backup => backup.active).map(backup => backup.restore?.state);
     if (backups.some(backup => backup.restore?.state === 'running')) return null;
-    if (wanted.some(backup => backup.restore?.state !== 'done')) return {action: 'restore_all', label: 'Restore all'};
+    const allTried = states.every(state => state === 'done' || state === 'failed');
+    if (states.length && !(allTried && states.includes('done'))) return {action: 'restore_all', label: 'Restore all'};
     return backups.length ? {action: 'setup', label: 'Set up backups'} : null;
   }
 

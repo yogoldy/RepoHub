@@ -117,7 +117,7 @@ Install RepoHub, sign in to the same iCloud account, and choose **Get my folders
 
 1. **Where are your backups?** RepoHub looks for backup folders in iCloud Drive. You can also link the Google account with your [encrypted copies](DRIVE_COPIES.md), or choose a folder on another disk.
 2. **Which folders do you want back?** Press **Restore** beside one folder, or **Restore all**. Folders that the old Mac no longer backed up are listed apart, and **Restore all** leaves them out. **Not found in this folder** counts the backups that the old Mac's list names but that aren't there.
-3. When everything is back, press **Set up backups**, and choose another backup folder for this Mac.
+3. When everything is back, press **Set up backups**, also if a damaged backup failed (it keeps its own **Try again**), and choose another backup folder for this Mac.
 
 Each folder goes into `Repo Hub Restores` in your home folder under its own name, after the same checks as any other restore. The old backups and their list are only read. The names of Google Drive copies are encrypted, so a copy shows its date until it is restored. RepoHub asks for your recovery code once.
 
