@@ -41,7 +41,9 @@
       item.icloud ? item.name + ' · ' + count(item.folders, 'folder') : count(item.folders, 'folder'),
       looking ? '' : button('open', 'Open', {index}, item.name));
     const cloud = found.map((item, index) => item.icloud ? folder(item, index) : '').join('')
-      || row('iCloud Drive', looking ? 'Looking for backups' : 'No backups found', looking ? '' : button('look', 'Look again'));
+      || row('iCloud Drive', looking ? 'Looking for backups' : earlier?.unread ? 'Couldn’t be read' : 'No backups found', looking ? '' : button('look', 'Look again'));
+    const unread = !looking && earlier?.unread && found.some(item => item.icloud)
+      ? row('iCloud Drive', 'Some folders couldn’t be read', button('look', 'Look again')) : '';
     const chosen = found.map((item, index) => item.icloud ? '' : folder(item, index)).join('');
     let google = '';
     if (drive?.activity?.job === 'link') google = row('Google Drive', 'Finish in your browser', button('drive_cancel', 'Cancel'));
@@ -51,7 +53,7 @@
           : button('drive_sign_in', 'Sign in', {account: account.id}, 'to ' + account.email))).join('')
         + row(drive.accounts.length ? 'Another Google account' : 'Google Drive', 'Not linked', button('drive_link', 'Link account'));
     }
-    return cloud + google + chosen + row('Somewhere else', 'Another folder or disk', button('choose', 'Choose folder'));
+    return cloud + unread + google + chosen + row('Somewhere else', 'Another folder or disk', button('choose', 'Choose folder'));
   }
 
   /** The line and the button of one folder, whatever it comes from. */
@@ -84,7 +86,8 @@
     });
   }
 
-  function list(backups, shown, occupied = false) {
+  /** `missing`: how many backups the old Mac's list names that aren't in the opened folder. */
+  function list(backups, shown, occupied = false, missing = 0) {
     const busy = occupied || backups.some(backup => backup.restore?.state === 'running');
     const line = (backup, index) => item(backup.name, [kinds[backup.kind], day(backup.completed_at),
       bytes(backup.archive_bytes)].filter(Boolean).join(' · '), backup.restore, {index}, busy);
@@ -92,7 +95,8 @@
     const others = backups.filter(backup => !backup.active).length;
     return some(true) + (others ? row('No longer backed up', count(others, 'item'),
       `<button type="button" data-action="toggle" aria-expanded="${shown}">${shown ? 'Hide' : 'Show'}</button>`)
-      + (shown ? '<div class="indented list-rows">' + some(false) + '</div>' : '') : '');
+      + (shown ? '<div class="indented list-rows">' + some(false) + '</div>' : '') : '')
+      + (missing ? row('Not found in this folder', count(missing, 'backup')) : '');
   }
 
   /** What the one main button does: everything that isn't back yet, then setting up. */
@@ -107,7 +111,7 @@
   if (typeof module === 'object' && module.exports) { module.exports = model; return; }
 
   const $ = id => document.getElementById(id);
-  let page, screen = 'home', account = null, earlier = null, drive = null, others = false, timer = null, busy = false;
+  let page, screen = 'home', account = null, earlier = null, drive = null, others = false, timer = null, busy = false, lost = false;
   let linking = null, search = null;  // Linked accounts before linking. How far looking in an account has come.
   const send = (command, fields = {}) => page.send('drive', {command, ...fields});
   const backups = () => account ? drive ? copies(drive, account) : [] : earlier?.backups || [];
@@ -120,7 +124,7 @@
     $('welcome-title').textContent = {home: 'What do you want to do?', where: 'Where are your backups?',
       list: 'Which folders do you want back?'}[screen];
     const html = screen === 'home' ? home() : screen === 'where' ? places(earlier, drive)
-      : searching ? row('Google Drive', 'Looking for copies') : rows.length ? list(rows, others, occupied)
+      : searching ? row('Google Drive', 'Looking for copies') : rows.length ? list(rows, others, occupied, account ? 0 : earlier?.opened?.missing)
         : row(account ? 'Google Drive' : 'Backups', account ? 'No copies in this account' : 'Reading the list');
     if ($('welcome-list').innerHTML !== html) $('welcome-list').innerHTML = html;
     $('welcome-back').textContent = screen === 'home' ? 'Quit Repo Hub' : 'Back';
@@ -139,7 +143,16 @@
   async function refresh() {
     clearTimeout(timer);
     if ($('welcome').hidden || account || screen === 'home') return;
-    try { take(await page.request('/api/earlier')); } catch (error) { $('welcome-error').textContent = error.message; }
+    try {
+      const value = await page.request('/api/earlier');
+      if (lost) $('welcome-error').textContent = '';
+      lost = false;
+      take(value);
+    } catch (error) {
+      lost = true;
+      $('welcome-error').textContent = error.message;
+      timer = setTimeout(refresh, 2000);
+    }
   }
 
   function take(value) {
@@ -171,10 +184,16 @@
   }
 
   function openAccount(id) {
+    // The app does one thing at a time, so during a restore only copies that were found before can be shown.
+    const restoring = drive.activity?.job === 'restore';
+    if (restoring && !(id in (drive.others || {}))) {
+      $('welcome-error').textContent = 'Wait until the current restore ends, or stop it.';
+      return;
+    }
     account = id;
-    search = 'asked';
+    search = restoring ? null : 'asked';
     go('list');
-    send('find', {account: id});
+    if (!restoring) send('find', {account: id});
   }
 
   const named = ({repo_id, part, backup}) => ({repo_id, part, backup});

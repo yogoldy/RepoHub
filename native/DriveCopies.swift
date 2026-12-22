@@ -62,6 +62,7 @@ struct DriveSettings: Codable, Equatable {
     private var activity: [String: Any]?
     private(set) var restored: [String: Any]?
     private(set) var results: [String: [String: Any]] = [:]  // By file, how each restore ended since the app opened.
+    private(set) var restoring = false  // Also between two folders. An app update waits for it.
     private var stopped = false  // Cancel also ends what would come after the current folder.
     private var lastRun = Date.distantPast
     private var network: NWPathMonitor?
@@ -458,6 +459,8 @@ struct DriveSettings: Codable, Equatable {
                 }
             }
             stopped = false
+            restoring = true
+            defer { restoring = false }
             leftoversChecked = false
             for copy in copies {
                 let file = copy["file_id"] as! String

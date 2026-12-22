@@ -211,9 +211,18 @@ import Security
         let noticesBefore = person.notices.count
         await drive.restore(account: "1001", files: nil, newMac: true)
         precondition(timesAsked == 0, "Everything is back already")
+        await drive.choose(repo: "Second-1", name: "Second", account: "1001")
+        await drive.routineRun(again: true)
         let again2 = DriveCopies(setup: setup, person: person)
+        var waitsForRestore = false
+        again2.changed = { if again2.restoring { waitsForRestore = true } }
         await again2.restore(account: "1001", files: nil, newMac: true)
-        precondition(timesAsked == 1 && person.notices.count == noticesBefore)
+        again2.changed = {}
+        precondition(waitsForRestore && !again2.restoring, "An app update waits until every folder is back")
+        precondition(timesAsked == 1 && person.notices.count == noticesBefore, "asked \(timesAsked) times")
+        precondition((again2.shown()["results"] as! [String: [String: Any]]).values
+            .filter { $0["result"] as? String == "restored" }.count == 2)
+        await drive.choose(repo: "Second-1", name: "Second", account: nil)
         let back = (again2.shown()["results"] as! [String: [String: Any]])[saved["file_id"] as! String]!
         precondition(back["result"] as? String == "restored" && back["folder"] as? String == "Example" && back["path"] == nil, "\(back)")
         person.whenAskedForCode = {}

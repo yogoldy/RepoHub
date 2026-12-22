@@ -82,7 +82,9 @@ enum HelperActivity {
     static let longestAge: TimeInterval = 60
 
     /// A backup, or a restore that a person is waiting for, comes before an update.
-    static func from(status: [String: Any]?, age: TimeInterval) -> HelperActivity {
+    /// `restoringCopy`: the app itself is restoring from Google Drive, which the helper knows nothing about.
+    static func from(status: [String: Any]?, age: TimeInterval, restoringCopy: Bool) -> HelperActivity {
+        if restoringCopy { return .busy }
         guard let status = status, age <= longestAge else { return .unavailable }
         guard let backup = status["backup"] as? [String: Any],
               backup["running"] as? Bool == false else { return .busy }

@@ -108,10 +108,15 @@ class NewMacTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 action()
         self.assertEqual(self.hub.earlier_backups(), [])
+        self.assertEqual(self.hub.earlier.status()["state"], "idle", "A refused request does nothing")
 
     def test_settings_from_before_setup_existed_are_no_new_install(self):
         config = {name: value for name, value in self.config.items() if name != "setup_required"}
         self.assertFalse(Hub(config).setup.status()["new_install"])
+
+    def test_an_interrupted_first_setup_is_no_new_install(self):
+        self.start().setup_recovery_required = True
+        self.assertFalse(self.hub.setup.status()["new_install"])
 
     def test_every_folder_comes_back_under_its_own_name_and_the_old_backups_stay_as_they_were(self):
         self.write_list(self.saved("Recipes", "Recipes-1"), self.saved("Client site", "Client-2"))
@@ -186,6 +191,67 @@ class NewMacTests(unittest.TestCase):
         self.assertEqual(self.restore(value["backups"])["backups"][0]["restore"]["state"], "done")
         self.assertEqual([path.name for path in (self.root / "Restores").iterdir()], ["Good"])
 
+    def test_every_part_is_offered_and_what_is_missing_is_counted(self):
+        nested, plain, kept = (self.saved(name, "unused")[1] for name in ("photos", "Plain", "Kept"))
+        key, site = self.saved("Site", "Site-1", linked={"assets/photos": nested, "Plain": plain, "gone": {**nested, "archive": "/x/gone"}},
+                               removed={"folder:old/Kept": {**kept, "name": "old/Kept"}})
+        self.write_list((key, {**site, "archive": "/x/Site/missing.tar.gz"}), self.saved("Good", "Good-1"))
+        self.start()
+        value = self.open(self.old)
+        self.assertEqual([(row["part"], row["name"]) for row in value["backups"]],
+                         [("linked/assets/photos", "assets/photos"), ("", "Good"), ("removed/folder:old/Kept", "old/Kept"), ("linked/Plain", "Plain")])
+        self.assertEqual(value["opened"]["missing"], 2, "The folder's own archive, and one linked folder")
+        after = self.restore(value["backups"])["backups"]
+        self.assertEqual({row["restore"]["state"] for row in after}, {"done"})
+        self.assertEqual({path.name for path in (self.root / "Restores").iterdir()}, {"photos", "Good", "Kept", "Plain"})
+
+    def test_a_list_that_is_not_downloaded_yet_is_never_written_over_or_called_absent(self):
+        self.write_list(self.saved("Example", "Example-1"))
+        (self.old / "index.json").rename(self.old / ".index.json.icloud")  # As macOS 13 shows it.
+        self.start()
+        with self.assertRaisesRegex(ValueError, "other backups"):
+            self.hub.setup.review(self.draft(self.old))
+        self.hub.earlier_action("look", {})
+        value = self.ready()
+        self.assertEqual((value["found"], value["unread"]), ([], True))
+        self.assertIn("downloaded", self.open(self.old)["error"])
+
+    def test_a_folder_that_cannot_be_read_is_not_called_empty(self):
+        self.write_list(self.saved("Example", "Example-1"))
+        other = self.cloud / "Website"
+        other.mkdir()
+        (other / "index.json").write_text("[]")
+        self.start()
+        def look():
+            self.hub.earlier_action("look", {})
+            value = self.ready()
+            return [item["name"] for item in value["found"]], value["unread"]
+        self.assertEqual(look(), (["Backups"], False), "Another project's index.json is no backup list")
+        self.addCleanup(os.chmod, self.old / "index.json", 0o600)
+        os.chmod(self.old / "index.json", 0)
+        self.assertEqual(look(), ([], True))
+        self.assertIn("couldn\u2019t read", self.open(self.cloud)["error"])
+        self.addCleanup(os.chmod, self.cloud, 0o700)
+        os.chmod(self.cloud, 0)
+        self.assertEqual(look(), ([], True))
+        self.hub.earlier.cloud = self.root / "absent"
+        self.assertEqual(look(), ([], False), "Without iCloud Drive there is nothing to read")
+
+    def test_a_damaged_list_always_gets_an_answer(self):
+        key, good = self.saved("Good", "Good-1")
+        self.write_list((key, {**good, "left_out": 5}), ("nul", {**good, "archive": "/x/\0/a"}))
+        self.start()
+        value = self.open(self.old)
+        self.assertEqual(([row["name"] for row in value["backups"]], value["opened"]["missing"]), (["Good"], 1))
+        deep = self.cloud / "Deep"
+        deep.mkdir()
+        (deep / "index.json").write_text('{"a":' + "[" * 200_000)
+        self.assertIn("can\u2019t be read", self.open(deep)["error"])
+        self.hub.earlier_action("look", {})
+        self.assertEqual([item["name"] for item in self.ready()["found"]], ["Backups"])
+        with patch.object(earlier_backups, "opened_list", side_effect=TypeError("synthetic")):
+            self.assertIn("couldn\u2019t read", self.open(self.old)["error"])
+
     def test_folders_without_a_usable_list_are_explained_and_a_parent_folder_works(self):
         self.write_list(self.saved("Example", "Example-1"))
         self.start()
@@ -222,6 +288,8 @@ class NewMacTests(unittest.TestCase):
         self.hub.backup()
         self.assertEqual([key for key in json.loads((self.cloud / "New/index.json").read_text()) if key != "repohub-data"], list(self.hub.repositories()))
         self.set_up(self.cloud / "New")  # Its own list is no obstacle.
+        with self.assertRaisesRegex(ValueError, "other backups"):
+            self.hub.setup.review(self.draft(self.old))
 
     def test_a_list_that_appears_after_the_review_also_stops_the_save(self):
         entry = self.saved("Example", "Example-1")

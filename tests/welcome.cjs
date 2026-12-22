@@ -12,6 +12,8 @@ assert.doesNotMatch(model.places({state: 'ready', found: []}, null), /Google/, '
 assert.match(text(model.places({state: 'looking', found: []}, drive)), /Looking for backups Google Drive Not linked Link account/);
 assert.match(text(model.places({state: 'ready', found: [{...folder, folders: 1}]}, {...drive, accounts: [
   {id: '1', email: 'a@example.test', connected: false}]})), /1 folder Open .*a@example\.test · Signed out Sign in/);
+assert.match(text(model.places({state: 'ready', found: [], unread: true}, null)), /iCloud Drive Couldn’t be read Look again/);
+assert.match(text(model.places({state: 'ready', found: [folder], unread: true}, null)), /5 folders Open iCloud Drive Some folders couldn’t be read Look again/);
 assert.match(text(model.places(null, {...drive, activity: {job: 'link'}})), /Finish in your browser Cancel/);
 
 const backup = (name, restore = null, active = true) => ({repo_id: name, part: '', backup: 'x', name, active, kind: 'folder',
@@ -30,12 +32,16 @@ assert.match(model.list(mixed, true), /class="indented list-rows">[\s\S]*Old/);
 assert.deepEqual(model.main(mixed), {action: 'setup', label: 'Set up backups'}, 'Folders nobody backs up any more are not waited for');
 assert.deepEqual(model.main([backup('A', {state: 'failed'}), backup('B')]), {action: 'restore_all', label: 'Restore all'});
 
+assert.match(text(model.list(mixed, false, false, 7)), /Not found in this folder 7 backups$/);
+
 const copy = {file_id: 'f1', size: 1024, completed_at: '2020-12-21T12:00:00Z'};
 const known = {...drive, others: {1: [copy]}};
 assert.match(text(model.list(model.copies(known, '1'), false)), /^Dec 21, 2020 1 KB Restore$/, 'The name is encrypted until it is opened');
 assert.match(text(model.list(model.copies({...known, results: {f1: {result: 'restored', name: 'Notes', folder: 'Notes'}}}, '1'), false)), /^Notes Restored Show in Finder$/);
 assert.match(text(model.list(model.copies({...known, activity: {job: 'restore', file_id: 'f1', stage: 'opening', percent: 45}}, '1'), false)), /Opening · 45% Stop/);
 assert.doesNotMatch(model.list(model.copies(known, '1'), false, true), /Restore/, 'Nothing else starts between two folders');
+
+assert.match(fs.readFileSync('web/setup.css', 'utf8'), /#welcome-list \{[^}]*grid-auto-rows: max-content/, 'A long list never squeezes a tall row');
 
 class Node {
   constructor() { this.children = []; this.hidden = false; this.textContent = ''; this.innerHTML = ''; }
@@ -47,7 +53,7 @@ class Node {
 }
 const turn = async () => { for (let index = 0; index < 20; index++) await new Promise(resolve => setImmediate(resolve)); };
 
-async function page(newInstall) {
+async function page(newInstall, fails = () => false) {
   const html = fs.readFileSync('web/setup.html', 'utf8');
   const nodes = Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(match => [match[1], new Node()]));
   assert.match(html, /<main id="welcome" class="welcome" hidden>/);
@@ -65,11 +71,12 @@ async function page(newInstall) {
     '/api/earlier/restore': () => (earlier = {...earlier, backups: [backup('A', {state: 'done', id: 'i', folder: 'A'}), backup('Old', null, false)]}),
   };
   const context = vm.createContext({
-    console, setTimeout, clearTimeout, Uint8Array, crypto: require('node:crypto').webcrypto,
+    console, clearTimeout, setTimeout: (run, delay) => setTimeout(run, delay / 100), Uint8Array, crypto: require('node:crypto').webcrypto,
     document: {getElementById: id => nodes[id], createElement: () => new Node(), createTextNode: value => ({textContent: value})},
     addEventListener: (name, run) => { (listeners[name] ||= []).push(run); },
     webkit: {messageHandlers: {repoHub: {postMessage: value => native.push({...value})}}},
     fetch: async (path, options = {}) => {
+      if (fails(path)) throw new Error('Load failed');
       if (options.body) posted.push({path, ...JSON.parse(options.body)});
       return {ok: true, json: async () => structuredClone(answers[path]())};
     },
@@ -83,7 +90,7 @@ async function page(newInstall) {
     await turn();
   };
   const tell = async (name, detail) => { for (const run of listeners[name]) await run({detail}); await turn(); };
-  return {nodes, posted, native, press, tell};
+  return {nodes, posted, native, press, tell, answers};
 }
 
 (async () => {
@@ -91,6 +98,25 @@ async function page(newInstall) {
   assert.equal(updated.nodes.welcome.hidden, true, 'An update never asks');
   assert.equal(updated.nodes['setup-form'].hidden, false);
   assert.equal(updated.nodes.back.disabled, true);
+
+  const unanswered = await page(false, path => path === '/api/setup');
+  unanswered.nodes.back.onclick();
+  assert.equal(unanswered.nodes.welcome.hidden, true, 'Back never asks when the settings could not be loaded');
+
+  let offline = false;
+  const interrupted = await page(true, path => offline && path === '/api/earlier');
+  const opened = {state: 'ready', found: [folder], error: null, opened: {name: 'Backups', missing: 2}};
+  interrupted.answers['/api/earlier/open'] = () => ({...opened, backups: [backup('A', {state: 'running', stage: 'unpacking', percent: 40})]});
+  interrupted.answers['/api/earlier'] = () => ({...opened, backups: [backup('A', {state: 'done', id: 'i', folder: 'A'})]});
+  await interrupted.press('where');
+  offline = true;
+  await interrupted.press('open', {index: '0'});
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(interrupted.nodes['welcome-error'].textContent, 'Load failed');
+  offline = false;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.match(text(interrupted.nodes['welcome-list'].innerHTML), /^A Restored .*Not found in this folder 2 backups$/, 'One lost answer does not end the updates');
+  assert.equal(interrupted.nodes['welcome-error'].textContent, '');
 
   const fresh = await page(true);
   const {nodes, native, posted, press, tell} = fresh;
@@ -120,7 +146,11 @@ async function page(newInstall) {
   assert.equal(asked.action, 'chooseEarlierBackups');
   await tell('repoHubSetupPicked', {request_id: asked.request_id, cancelled: true, paths: []});
   assert.equal(nodes['welcome-title'].textContent, 'Where are your backups?');
+  const pickers = () => native.filter(message => message.action === 'chooseEarlierBackups').length;
+  const before = pickers();
   await press('choose');
+  await press('choose');
+  assert.equal(pickers(), before + 1, 'A second click asks for no second picker, whose answer would never come');
   await tell('repoHubSetupPicked', {request_id: native.at(-1).request_id, cancelled: false, paths: ['/disk/Backups']});
   assert.deepEqual(posted.at(-1), {path: '/api/earlier/open', path: '/disk/Backups'});
 
@@ -141,6 +171,20 @@ async function page(newInstall) {
   assert.deepEqual(native.at(-1), {action: 'drive', command: 'restore_all', account: '1'});
   await press('restore', {index: '0'});
   assert.deepEqual(native.at(-1), {action: 'drive', command: 'restore', account: '1', file_id: 'f1'});
+  const other = {id: '2', email: 'b@example.test', connected: true};
+  const restoring = {...linked, accounts: [...linked.accounts, other], others: {1: [copy]}, busy: true,
+    activity: {job: 'restore', file_id: 'f1', stage: 'opening', percent: 45}};
+  await tell('repoHubDrive', restoring);
+  nodes['welcome-back'].onclick();
+  await turn();
+  await press('drive_open', {account: '2'});
+  assert.match(nodes['welcome-error'].textContent, /current restore/, 'Another account cannot be searched meanwhile');
+  assert.equal(nodes['welcome-title'].textContent, 'Where are your backups?');
+  await press('drive_open', {account: '1'});
+  await tell('repoHubDrive', restoring);
+  assert.match(nodes['welcome-list'].innerHTML, /data-action="stop"/, 'Coming back during a restore still offers Stop');
+  await tell('repoHubDrive', linked);
+
   nodes['welcome-back'].onclick();
   await turn();
   await press('drive_open', {account: '1'});

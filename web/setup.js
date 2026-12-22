@@ -116,6 +116,7 @@
     finally { busy = false; render(); }
   }
   function choose(action) {
+    if (pending) return;  // The app shows one folder picker and answers only the request that opened it.
     const bytes = new Uint8Array(12); crypto.getRandomValues(bytes);
     pending = {id: [...bytes].map(value => value.toString(16).padStart(2, '0')).join(''), action};
     send(action, {request_id: pending.id}); render();
@@ -220,7 +221,7 @@
       $('reload').disabled = false;
     } catch (error) { failure(error); busy = false; render(); }
   }
-  $('back').onclick = () => step === 0 ? welcome() : show(step - 1);
+  $('back').onclick = () => step > 0 ? show(step - 1) : initial?.new_install && welcome();
   $('next').onclick = async () => {
     if (step === 4) return finish(false);
     if (step === 0 && !(draft.mode === 'home' ? draft.home : draft.paths.length)) return failure(new Error('Choose at least one source.'));

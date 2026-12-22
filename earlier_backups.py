@@ -11,6 +11,8 @@ import stat
 import tarfile
 import threading
 
+from outside_items import valid_link_path
+
 LIST_NAME = "index.json"
 OWN_DATA = "repohub-data"
 CLOUD = "Library/Mobile Documents/com~apple~CloudDocs"
@@ -30,12 +32,14 @@ def read_list(folder):
     try:
         kind = path.lstat()
     except FileNotFoundError:
+        if os.path.lexists(path.with_name("." + LIST_NAME + ".icloud")):  # How macOS 13 shows a file that isn't here yet.
+            raise ValueError("The list of backups in this folder isn\u2019t downloaded from iCloud yet. Download it in Finder first.")
         return None
     if not stat.S_ISREG(kind.st_mode) or kind.st_size > LIST_BYTES:
         raise ValueError("The list of backups in this folder can\u2019t be read.")
     try:
         value = json.loads(path.read_bytes())
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise ValueError("The list of backups in this folder can\u2019t be read.") from error
     if not isinstance(value, dict) or not all(isinstance(entry, dict) for entry in value.values()):
         raise ValueError("The list of backups in this folder can\u2019t be read.")
@@ -61,7 +65,7 @@ def find_archive(folder, recorded):
         try:
             if stat.S_ISREG(path.lstat().st_mode) and path.parent.resolve() == path.parent:
                 return str(path)
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
@@ -83,31 +87,37 @@ def cleaned(entry, folder):
             result[name] = entry[name]
     for name in ("archive_bytes", "source_bytes", "source_files"):
         result[name] = entry[name] if type(entry.get(name)) is int and entry[name] >= 0 else 0
-    result["left_out"] = [{"path": item["path"], "rebuild": item["rebuild"]} for item in entry.get("left_out") or []
+    left_out = entry["left_out"] if isinstance(entry.get("left_out"), list) else []
+    result["left_out"] = [{"path": item["path"], "rebuild": item["rebuild"]} for item in left_out
                           if isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ("path", "rebuild"))]
     return result
 
 
 def opened_list(folder, saved):
-    """The records that can be restored from here, and how many archives are missing."""
+    """The records that can be restored from here, and how many archives are missing.
+
+    A folder whose own archive is missing still offers its separate parts.
+    """
     index, missing = {}, 0
     for key, entry in saved.items():
         if key == OWN_DATA or not ID.fullmatch(key):
             continue
-        current = cleaned(entry, folder)
-        if current is None:
-            missing += 1
-            continue
-        current["name"] = entry["name"] if usable(entry.get("name")) else Path(current["archive"]).parent.name
+        own = cleaned(entry, folder)
+        missing += own is None
+        current = own or {}
+        current["name"] = (entry["name"] if usable(entry.get("name"))
+                           else Path(own["archive"]).parent.name if own else key)
         for group in GROUPS:
             for name, part in (entry[group].items() if isinstance(entry.get(group), dict) else ()):
                 record = cleaned(part, folder)
                 label = part.get("name") if group == "removed" and isinstance(part, dict) else name
-                if record is None or not usable(name) or not usable(label):
+                # A linked folder is named by its path inside its repo, such as assets/photos.
+                if record is None or not valid_link_path(name) or not valid_link_path(label):
                     missing += 1
                 else:
                     current.setdefault(group, {})[name] = {**record, "name": label}
-        index[key] = current
+        if own or any(group in current for group in GROUPS):
+            index[key] = current
     return index, missing
 
 
@@ -121,7 +131,7 @@ def still_backed_up(folder, saved):
                 return None
             rows = json.loads(archive.extractfile(member).read())["workspaces"]
             return {row["id"] for row in rows if row["active"]}
-    except (OSError, EOFError, ValueError, KeyError, TypeError, StopIteration, tarfile.TarError):
+    except (OSError, EOFError, ValueError, RecursionError, KeyError, TypeError, StopIteration, tarfile.TarError):
         return None
 
 
@@ -131,7 +141,7 @@ class EarlierBackups:
         self.cloud = Path(cloud_root) if cloud_root else Path.home() / CLOUD
         self.lock = threading.Lock()
         self.turn = 0
-        self.state = {"state": "idle", "found": [], "error": None, "opened": None}
+        self.state = {"state": "idle", "found": [], "unread": False, "error": None, "opened": None}
         self.index, self.active = {}, set()
 
     def status(self):
@@ -154,7 +164,7 @@ class EarlierBackups:
     def run(self, work, turn):
         try:
             result = work()
-        except (OSError, ValueError) as error:
+        except Exception as error:  # The page waits for an answer, whatever the folder contained.
             words = str(error) if isinstance(error, (NoBackups, ValueError)) else "macOS couldn\u2019t read this folder."
             result = {"error": words}
         with self.lock:
@@ -168,9 +178,12 @@ class EarlierBackups:
         """Backup folders at the top of iCloud Drive, the usual place."""
         def work():
             try:
-                return {"found": self.within(self.cloud)}
+                found, unread = self.within(self.cloud)
+                return {"found": found, "unread": unread}
+            except FileNotFoundError:
+                return {"found": [], "unread": False}  # iCloud Drive is off. A folder can still be chosen.
             except OSError:
-                return {"found": []}  # iCloud Drive is off or can't be read. A folder can still be chosen.
+                return {"found": [], "unread": True}
         return self.begin(work)
 
     def open(self, path):
@@ -182,11 +195,13 @@ class EarlierBackups:
             folder = Path(path).resolve()
             saved = read_list(folder)
             if not saved:
-                found = self.within(folder)
+                found, unread = self.within(folder)
                 if len(found) != 1:
                     if found:
                         return {"found": [item for item in self.status()["found"] if item["icloud"]]
                                 + [{**item, "icloud": False} for item in found]}
+                    if unread:
+                        raise PermissionError("A folder inside couldn't be read")
                     raise NoBackups("There are no Repo Hub backups in this folder.")
                 folder = Path(found[0]["path"])
                 saved = read_list(folder)
@@ -200,17 +215,22 @@ class EarlierBackups:
 
     @staticmethod
     def within(parent):
-        found = []
+        """The backup folders directly inside, and whether anything there couldn't be read."""
+        found, unread = [], False
         for folder in sorted(Path(parent).iterdir()):
             try:
                 if folder.name.startswith(".") or folder.is_symlink() or not folder.is_dir():
                     continue
                 saved = read_list(folder) or {}
-            except (OSError, ValueError):
+            except ValueError:
+                unread = unread or os.path.lexists(folder / ("." + LIST_NAME + ".icloud"))
+                continue  # Any other file with this name is not a list of backups.
+            except OSError:
+                unread = True
                 continue
             keys = {key for key, entry in saved.items() if key != OWN_DATA and entry.get("archive")}
             if keys:
                 active = still_backed_up(folder, saved)
                 found.append({"path": str(folder), "name": folder.name, "icloud": True,
                               "folders": len(keys if active is None else keys & active)})
-        return found
+        return found, unread

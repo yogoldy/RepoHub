@@ -140,7 +140,7 @@ class RestoreService:
                 if self.destination.is_symlink() or not self.destination.is_dir():
                     raise RestoreFailed("The folder for restored files can\u2019t be used.", "io_error")
                 parent = self.destination
-                name = chosen["name"]
+                name = Path(chosen["name"]).name  # A linked folder is named by its path inside its repo.
                 if not plain or os.path.lexists(parent / name):
                     name = free_name(parent, name, timestamp(chosen["completed_at"]) or time.time())
             result = Restore(chosen["entry"], self.folders, lambda: self.check(cancelled), self.progress).run(parent, name)

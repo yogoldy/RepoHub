@@ -31,7 +31,12 @@ class NativeDriveTests(unittest.TestCase):
             source.mkdir(parents=True)
             (source / "notes.txt").write_text("synthetic contents")
             entry = snapshot(source, mac / "cloud", mac / "state/staging")
-            (mac / "state/backups.json").write_text(json.dumps({"Example-1": {**entry, "name": "Example"}}))
+            second = mac / "source/Second"
+            second.mkdir()
+            (second / "notes.txt").write_text("second contents")
+            other = snapshot(second, mac / "cloud", mac / "state/staging")
+            (mac / "state/backups.json").write_text(json.dumps({"Example-1": {**entry, "name": "Example"},
+                                                                "Second-1": {**other, "name": "Second"}}))
             google = FakeGoogle().start()
             self.addCleanup(google.stop)
             result = subprocess.run([str(checks), google.address, str(age_tools.folder()), str(mac), sys.executable, str(ROOT)],

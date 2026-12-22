@@ -1177,8 +1177,8 @@
         "restore_finished",
         "setup_applied"
       ],
-      "cause_and_solution": "Ask what the person wants before setup, only where setup was never finished. Read the old list from the chosen folder, find each archive inside that folder, and restore through the same engine as any other restore. Setup refuses a folder whose list names backups that this Mac didn't make.",
-      "required_behavior": "An update never shows this question. Nothing in the opened folder is changed, and its list can't name a file outside it. Each folder is restored beside what exists, one failure doesn't stop the others, and Stop ends them all.",
+      "cause_and_solution": "Ask what the person wants before setup, only where setup was never finished. Read the old list from the chosen folder, find each archive inside that folder, and restore through the same engine as any other restore. Setup refuses a folder whose list names backups that this Mac didn't make, or whose list isn't downloaded or can't be read.",
+      "required_behavior": "An update never shows this question. Nothing in the opened folder is changed, and its list can't name a file outside it. Each folder is restored beside what exists, one failure doesn't stop the others, and Stop ends them all. Backups that the list names but that aren't there are counted on the page, a folder that couldn't be read is never called empty, and an app update waits for a restore from Google Drive too.",
       "test_ids": [
         "test_new_mac.NewMacTests.test_only_a_mac_that_was_never_set_up_is_asked",
         "test_new_mac.NewMacTests.test_the_actual_page_asks_only_on_a_new_install",
@@ -1187,9 +1187,15 @@
         "test_new_mac.NewMacTests.test_a_damaged_backup_fails_alone_and_stopping_ends_the_rest",
         "test_new_mac.NewMacTests.test_setup_never_writes_over_the_list_of_another_mac",
         "test_new_mac.NewMacTests.test_a_list_that_appears_after_the_review_also_stops_the_save",
+        "test_new_mac.NewMacTests.test_every_part_is_offered_and_what_is_missing_is_counted",
+        "test_new_mac.NewMacTests.test_a_list_that_is_not_downloaded_yet_is_never_written_over_or_called_absent",
+        "test_new_mac.NewMacTests.test_a_folder_that_cannot_be_read_is_not_called_empty",
+        "test_new_mac.NewMacTests.test_a_damaged_list_always_gets_an_answer",
+        "test_new_mac.NewMacTests.test_an_interrupted_first_setup_is_no_new_install",
+        "test_drive_native.NativeDriveTests.test_sign_in_recovery_code_choices_restore_and_unlinking",
         "test_drive_restore.DriveRestoreTests.test_a_new_mac_gets_the_own_name_only_when_nothing_has_it"
       ],
-      "remaining_gap": "The other Mac and its iCloud Drive are simulated. This was not tried on a Mac that was just erased."
+      "remaining_gap": "The other Mac and its iCloud Drive are simulated. This was not tried on a Mac that was just erased. How macOS 13 shows a file that isn't downloaded is simulated, and an archive in that form counts as not found."
     }
   ]
 }

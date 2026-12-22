@@ -56,7 +56,8 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 updates = AppUpdates(application: application)
                 updates?.helperActivity = { [weak self] in
                     guard let self = self else { return .unavailable }
-                    return HelperActivity.from(status: self.lastStatus, age: Date().timeIntervalSince(self.lastStatusAt))
+                    return HelperActivity.from(status: self.lastStatus, age: Date().timeIntervalSince(self.lastStatusAt),
+                                               restoringCopy: self.drive?.restoring == true)
                 }
                 drive = application.driveSetup(openBrowser: { NSWorkspace.shared.open($0) })
                     .map { DriveCopies(setup: $0, person: driveDialogs) }
