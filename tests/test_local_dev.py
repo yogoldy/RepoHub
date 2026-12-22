@@ -75,9 +75,11 @@ class LocalDevTests(unittest.TestCase):
                 }))
                 return SimpleNamespace(returncode=1 if fail == 'gate' else 0)
             events.append('publish')
+            self.assertEqual(arguments[-2:], ['--minimum-build', '21'])
             self.assertEqual(arguments[1:4], ['tools/channel_release.py', 'dev', '--publish'])
             self.assertEqual(kwargs['env']['REPOHUB_RELEASE_MODE'], 'developer_id')
             self.assertEqual(kwargs['env']['REPOHUB_SPARKLE_PRIVATE_KEY'], original['REPOHUB_SPARKLE_PRIVATE_KEY'])
+            self.assertEqual(kwargs['env']['REPOHUB_GOOGLE_CLIENT_FILE'], '/private/client.json')
             held_environments.append(kwargs['env'])
             publication = {'published': 'repohub-v0.1.0-b10', 'channel': 'dev', 'feed_url': feed_url('dev')}
             return SimpleNamespace(returncode=1 if fail == 'publish' else 0,
@@ -99,9 +101,9 @@ class LocalDevTests(unittest.TestCase):
                 patch('tools.local_dev.getpass.getpass', side_effect=AssertionError('Repeated secret prompt')):
             if fail or changed:
                 with self.assertRaises(local_dev.LocalDevError):
-                    local_dev.publish(True)
+                    local_dev.publish(True, Path('/private/client.json'), 21)
             else:
-                self.assertEqual(local_dev.publish(True)['channel'], 'dev')
+                self.assertEqual(local_dev.publish(True, Path('/private/client.json'), 21)['channel'], 'dev')
         for environment in held_environments:
             self.assertTrue(local_dev.CREDENTIAL_NAMES.isdisjoint(environment))
         if fail or changed:

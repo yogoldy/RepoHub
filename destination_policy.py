@@ -14,10 +14,14 @@ def icloud_root():
 def inspect_destination(raw, sources, state, *, expected=None, cloud_root=None, required_bytes=0):
     if not isinstance(raw, str) or not Path(raw).is_absolute() or '\x00' in raw:
         raise ValueError('Choose an iCloud Drive folder')
+    try:
+        cloud = Path(cloud_root or icloud_root()).resolve(strict=True)
+    except FileNotFoundError:
+        raise ValueError('iCloud Drive is off on this Mac. Turn it on in System Settings, under your name and iCloud, '
+                         'then choose the folder again.') from None
     destination = Path(raw).resolve(strict=True)
-    cloud = Path(cloud_root or icloud_root()).resolve(strict=True)
     if destination != cloud and cloud not in destination.parents:
-        raise ValueError('Choose a folder inside iCloud Drive for this release')
+        raise ValueError('Choose a folder inside iCloud Drive')
     if any(overlaps(destination, Path(path)) for path in [*sources, state]):
         raise ValueError('The backup destination must be separate from sources and app state')
     identity = source_identity(destination)

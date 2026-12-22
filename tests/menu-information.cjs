@@ -57,7 +57,7 @@ nodes.get('info-close').onclick();
 assert.equal(dialog.open, false);
 // The technical region is outside the repo pane and before global backup controls.
 assert.match(html, /<div id="repo-expansion"[^>]*hidden>[\s\S]*?<section id="detail"[^>]*hidden>[\s\S]*?<section id="technical-panel"[^>]*hidden>/);
-assert.ok(source.indexOf('const technicalMarkup') > source.indexOf('id="report-status"'));
+assert.ok(source.indexOf('const technicalMarkup') < source.indexOf('id="report-status"'), 'Reporting is one level down');
 console.log('Information navigation, selected-folder demonstration and detail-region checks passed');
 
 // Render two repositories through the actual detail controller and preserve each
@@ -101,9 +101,10 @@ const renderContext = vm.createContext({
 vm.runInContext(source.slice(source.indexOf('function renderDetail('),
   source.indexOf('function selectRepo(')), renderContext);
 vm.runInContext('renderDetail()', renderContext);
-assert.match(detailRegion.innerHTML, /id="report-status"/);
+assert.match(technicalRegion.innerHTML, /id="report-status"/);
+assert.doesNotMatch(detailRegion.innerHTML, /id="report-status"|id="outside-review"/);
 assert.doesNotMatch(detailRegion.innerHTML, /id="technical-details"/);
-assert.match(technicalRegion.innerHTML, /Technical details/);
+assert.match(technicalRegion.innerHTML, /<summary[^>]*>More</);
 const oldDisclosure = detailNodes.get('technical-details');
 oldDisclosure.open = true;
 oldDisclosure.ontoggle();

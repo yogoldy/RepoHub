@@ -2,16 +2,17 @@ import base64
 import io
 import json
 from pathlib import Path
+import plistlib
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools.package_app import build, extract, inventory, runtime_modules, validate_options, verify
+from tools.package_app import build, extract, google_client, inventory, runtime_modules, validate_options, verify
 
 
 EXPECTED_WEB_ASSETS = {
-    'app.js', 'diagnostics-client.js', 'index.html', 'menu-appearance.js', 'update-channels.js', 'outside-items.js',
+    'app.js', 'diagnostics-client.js', 'index.html', 'menu-appearance.js', 'update-channels.js', 'outside-items.js', 'restore.js', 'rebuildable.js', 'drive-copies.js',
     'menu.css', 'menu.html', 'menu.js', 'notes.html', 'readiness.css',
     'readiness.js', 'repo-status.js', 'report-preview.js', 'report.css',
     'style.css', 'view-client.js', 'workspace-setup.css', 'workspace-setup.js',
@@ -28,11 +29,15 @@ class AppPackageTests(unittest.TestCase):
         (root / 'repohub.py').write_text('# synthetic helper\n')
         return web
 
-    def build_fixture(self, root):
+    def build_fixture(self, root, **options):
         def unpack_dependency(archive, destination):
             if destination.name == 'sparkle':
                 (destination / 'Sparkle.framework').mkdir(parents=True)
                 (destination / 'LICENSE').write_text('synthetic license')
+            elif destination.name == 'age':
+                (destination / 'age').mkdir(parents=True)
+                for name in ('age', 'age-keygen', 'LICENSE', 'age-plugin-batchpass'):
+                    (destination / 'age' / name).write_text('synthetic ' + name)
             else:
                 (destination / 'python/python').mkdir(parents=True)
                 (destination / 'python/python/python3').write_text('synthetic interpreter')
@@ -50,7 +55,7 @@ class AppPackageTests(unittest.TestCase):
                 patch('tools.package_app.run'):
             build(output, root / 'cache', '0.1.0', '1',
                   'com.leogoldberg.repohub.test.assets', 'http://127.0.0.1:8781/appcast.xml',
-                  base64.b64encode(b'x' * 32).decode(), test=True)
+                  base64.b64encode(b'x' * 32).decode(), test=True, **options)
         return output
 
     def test_bundle_web_allowlist_excludes_unlisted_files_and_directories(self):
@@ -90,6 +95,34 @@ class AppPackageTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'invalid_web_asset'):
                     self.build_fixture(root)
                 self.assertFalse((root / 'Built.app').exists())
+
+    def test_google_client_is_optional_and_only_reaches_the_signed_information_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.package_source(root)
+            plain = self.build_fixture(root)
+            self.assertNotIn('RepoHubGoogleClientID', plistlib.loads((plain / 'Contents/Info.plist').read_bytes()))
+            self.assertEqual({path.name for path in (plain / 'Contents/Resources/age').iterdir()}, {'age', 'age-keygen', 'LICENSE'})
+            plain.rename(root / 'Without.app')
+            client = root / 'client.json'
+            identifier = '1234567890-synthetic.apps.googleusercontent.com'
+            client.write_text(json.dumps({'installed': {'client_id': identifier, 'client_secret': 'synthetic-secret'}}))
+            app = self.build_fixture(root, google_client_file=client)
+            information = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+            self.assertEqual((information['RepoHubGoogleClientID'], information['RepoHubGoogleClientSecret']),
+                             (identifier, 'synthetic-secret'))
+            for path in (app / 'Contents/Resources').rglob('*'):
+                if path.is_file():
+                    self.assertNotIn(b'synthetic-secret', path.read_bytes())
+
+    def test_an_invalid_google_client_stops_the_build_without_repeating_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            client = Path(folder) / 'client.json'
+            for contents in ('private words', '{"web": {}}', json.dumps({'installed': {'client_id': 'x', 'client_secret': 'private words'}})):
+                client.write_text(contents)
+                with self.assertRaises(ValueError) as failure:
+                    google_client(client)
+                self.assertEqual(str(failure.exception), 'invalid_google_client')
 
     def test_integrity_rejects_missing_changed_and_extra_components(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -91,7 +91,7 @@
     try{
       sessionToken=(await api('/api/session')).token;
       delivery=await api('/api/reports/send',{report_id:preview.report_id,preview_digest:preview.preview_digest,account:connection.account,confirm:true});
-      if(delivery.state==='failed')el('report-error').textContent=delivery.error_code==='github_access_denied'?'GitHub denied access to submit this report. Signing in does not confirm permission to post. Check that your token is valid, selects yogoldy/RepoHub, and has Issues: read and write. Then retry this saved report. Your draft is kept.':'GitHub did not accept the report. Check your connection and permissions, then retry. Your draft is kept.';
+      if(delivery.state==='failed')el('report-error').textContent=delivery.error_code==='github_access_denied'?'GitHub denied access to submit this report. Signing in does not confirm permission to post. Check that your token is still valid and has the public_repo scope. Then retry this saved report. Your draft is kept.':'GitHub did not accept the report. Check your connection and permissions, then retry. Your draft is kept.';
       if(delivery.state==='uncertain')el('report-error').textContent='GitHub may have received this report. Check delivery later; this will not post another copy.';
     }catch{
       // A lost helper response may hide a successful send. Never recreate the

@@ -6,7 +6,7 @@ REASONS = frozenset({'user_requested', 'scheduled_check', 'backup_busy', 'helper
                      'verified_update', 'update_available', 'sparkle_aborted',
                      'component_mismatch', 'matching_helper', 'recovery_unavailable',
                      'no_update', 'user_cancelled', 'check_finished', 'channel_changed', 'channel_mismatch',
-                     'another_copy_running'})
+                     'another_copy_running', 'helper_unavailable'})
 
 
 def update_evidence(value, release):

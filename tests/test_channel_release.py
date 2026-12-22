@@ -19,7 +19,7 @@ from tools.channel_release import (
     publish_candidate, qualify, matching_candidate, verify_archive_signature, verify_package, write_proof,
 )
 from tools.package_app import sha256
-from tools.release_policy import release_number, release_plan
+from tools.release_policy import next_build, release_number, release_plan
 from tools.update_feed import appcast
 from tools.publish_release import main as retired_publisher
 
@@ -58,8 +58,8 @@ def gate(revision=SHA):
 def acceptance(receipt):
     return {**{key: receipt[key] for key in ('source_revision', 'build', 'archive_sha256')},
             'schema': 1, 'hosts': {
-                'pro': {case: 'passed' for case in ACCEPTANCE_CASES},
-                'air': {case: 'passed' for case in ACCEPTANCE_CASES | {'onboarding'}},
+                'first': {case: 'passed' for case in ACCEPTANCE_CASES},
+                'second': {case: 'passed' for case in ACCEPTANCE_CASES | {'onboarding'}},
             }}
 
 
@@ -162,6 +162,15 @@ class ChannelReleaseTests(unittest.TestCase):
                 feed_url(wrong)
         with self.assertRaises(ValueError):
             channel_plan(9, SHA, 'stable')
+
+    def test_a_higher_number_reaches_macs_with_local_builds_and_never_goes_back(self):
+        history = [{'tag_name': channel_plan(14, SHA, 'dev')['tag']}]
+        self.assertEqual(next_build(history), 15)
+        self.assertEqual(next_build(history, 21), 21)
+        self.assertEqual(channel_plan(next_build(history, 21), SHA, 'dev')['version'], '0.2.1')
+        for wrong in (14, 0, -1, 66, True, '21', 21.0):
+            with self.subTest(wrong), self.assertRaisesRegex(ValueError, 'minimum_build_out_of_range'):
+                next_build(history, wrong)
 
     def test_github_qualification_requires_exact_successful_nonfork_push_and_real_contract(self):
         run = {'head_branch': 'main', 'event': 'push', 'status': 'completed',
@@ -293,7 +302,7 @@ class ChannelReleaseTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         require_acceptance(value, receipt)
                 value = acceptance(receipt)
-                value['hosts']['air']['permissions'] = 'pending'
+                value['hosts']['second']['permissions'] = 'pending'
                 with self.assertRaises(ValueError):
                     require_acceptance(value, receipt)
                 with self.assertRaisesRegex(ValueError, 'approval'):
@@ -315,13 +324,13 @@ class ChannelReleaseTests(unittest.TestCase):
             finally:
                 path.unlink(missing_ok=True)
 
-    def test_pro_only_exception_is_explicit_exact_release_scoped_and_preserves_default_air_gate(self):
+    def test_one_mac_exception_is_explicit_exact_release_scoped_and_preserves_the_second_mac_gate(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             receipt = fixture(folder)
             value = acceptance(receipt)
-            value['hosts'].pop('air')
-            value['exception'] = {'kind': 'pro_only_once', 'tag': receipt['tag']}
+            value['hosts'].pop('second')
+            value['exception'] = {'kind': 'one_mac_once', 'tag': receipt['tag']}
             with self.assertRaises(ValueError):
                 require_acceptance(value, receipt)
             for flag in ('foreign-tag', ''):
@@ -332,23 +341,23 @@ class ChannelReleaseTests(unittest.TestCase):
                 require_acceptance(missing_approval, receipt, receipt['tag'])
             for case in ACCEPTANCE_CASES:
                 invalid = copy.deepcopy(value)
-                invalid['hosts']['pro'][case] = 'pending'
+                invalid['hosts']['first'][case] = 'pending'
                 with self.assertRaises(ValueError):
                     require_acceptance(invalid, receipt, receipt['tag'])
-            self.assertEqual(require_acceptance(value, receipt, receipt['tag']), 'pro_only_exception')
+            self.assertEqual(require_acceptance(value, receipt, receipt['tag']), 'one_mac_exception')
             proof = verify_package(folder)[1]
             qualify(FakeChannelGitHub(folder), folder, receipt, proof, gate(), 123)
             proof = verify_package(folder)[1]
-            path = folder.parent / (folder.name + '-pro-only.json')
+            path = folder.parent / (folder.name + '-one-mac.json')
             try:
                 path.write_text(json.dumps(value))
                 github = FakeChannelGitHub(folder)
                 original = (folder / receipt['archive']).read_bytes()
                 promote(github, folder, receipt, proof, 'stable', gate(), 124,
-                        path, receipt['tag'], pro_only_exception=receipt['tag'])
+                        path, receipt['tag'], one_mac_exception=receipt['tag'])
                 current = verify_package(folder, 'stable')[1]
-                self.assertEqual(current['acceptance_scope'], 'pro_only_exception')
-                self.assertIn('The release-specific exception waives checks for host air', (folder / 'appcast.xml').read_text())
+                self.assertEqual(current['acceptance_scope'], 'one_mac_exception')
+                self.assertIn('The release-specific exception waives checks on the second test Mac', (folder / 'appcast.xml').read_text())
                 self.assertEqual((folder / receipt['archive']).read_bytes(), original)
                 self.assertNotIn('upload', github.events)
             finally:
@@ -547,14 +556,14 @@ class ChannelReleaseTests(unittest.TestCase):
             change_feed_stage(folder, 'stable')
             write_proof(folder, receipt, 'stable', 124, b'controlled acceptance', 123,
                         {'local_checks': 'passed', 'github_checks': 'passed',
-                         'installed_acceptance': 'passed'}, 'pro_only_exception')
+                         'installed_acceptance': 'passed'}, 'one_mac_exception')
             with patch.object(github, 'assert_lock'), patch.object(github, 'latest', return_value={'tag_name': receipt['tag']}), \
                     patch('tools.channel_release.command', side_effect=command):
                 github.publish_feed('stable', receipt, folder)
             self.assertEqual(len(calls), 1)
             self.assertIn('--prerelease=false', calls[0])
             self.assertIn('--latest', calls[0])
-            self.assertIn('A release-specific exception waives checks for host air', calls[0][calls[0].index('--notes') + 1])
+            self.assertIn('A release-specific exception waives checks on the second test Mac', calls[0][calls[0].index('--notes') + 1])
             self.assertNotIn('installed-build checks recorded for both required hosts', calls[0][calls[0].index('--notes') + 1])
             self.assertEqual(calls[0][calls[0].index('--title') + 1], 'RepoHub ' + receipt['version'])
 

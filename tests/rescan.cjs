@@ -9,7 +9,7 @@ const inputs = [];
 function node(id) {
   if (!nodes.has(id)) nodes.set(id, {disabled:false, textContent:'', lastElementChild:{},
     parentElement:null, append(child){child.parentElement=this;}, insertBefore(child){child.parentElement=this;},
-    addEventListener(){}, close(){this.open=false;}, showModal(){this.open=true;},
+    addEventListener(){}, setAttribute(){}, close(){this.open=false;}, showModal(){this.open=true;},
     querySelectorAll(selector){return inputs.filter(input=>selector.includes(':checked') ? input.checked : !input.disabled);}});
   return nodes.get(id);
 }

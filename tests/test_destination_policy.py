@@ -29,6 +29,10 @@ class DestinationTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.target.iterdir()), ['keep'])
         self.assertEqual((self.target / 'keep').read_text(), 'existing archive')
 
+    def test_a_mac_without_icloud_drive_is_told_how_to_turn_it_on(self):
+        with self.assertRaisesRegex(ValueError, 'iCloud Drive is off on this Mac. Turn it on in System Settings'):
+            inspect_destination(str(self.target), [self.source], self.state, cloud_root=self.base / 'no cloud')
+
     def test_outside_alias_overlap_missing_and_disk_full_are_rejected(self):
         outside = self.base / 'outside'; outside.mkdir()
         alias = self.cloud / 'alias'; alias.symlink_to(outside)

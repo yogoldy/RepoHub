@@ -14,7 +14,7 @@ def summarize(events):
     input_mismatches = []
     sessions = set()
     first = last = None
-    backend = {}
+    backend, unchanged = {}, {}
     for event in events:
         kind = event.get('event')
         counts[kind] += 1
@@ -31,13 +31,17 @@ def summarize(events):
             latest[ref] = {key: event.get(key) for key in ('utc', 'scan_id', 'reason', 'verification_state', 'needs_backup', 'counts', 'source_signature', 'backup_signature', 'samples', 'ignored_finder_only', 'backup_required', 'edit_signature')}
         elif kind == 'status_repo':
             backend[(event.get('session_id'), event.get('observation_id'), ref)] = {key: event.get(key) for key in ('run_id', 'archive_ref', 'reason', 'copying', 'verification_archive_ref', 'cloud_archive_ref', 'verification_state', 'needs_backup', 'counts', 'fresh', 'mode', 'has_error', 'has_backup', 'backup_hash_ref', 'ignored_finder_only', 'backup_required', 'edit_signature')}
+            unchanged[(event.get('session_id'), ref)] = backend[(event.get('session_id'), event.get('observation_id'), ref)]
             # The report has bounded working memory even across seven days of logs.
             if len(backend) > 8192:
                 backend.pop(next(iter(backend)))
         elif kind == 'ui_presented':
             surface = event.get('surface') + ('_native' if event.get('native') else '_browser')
             presented = {key: event.get(key) for key in ('utc', 'run_id', 'archive_ref', 'reason', 'observation_id', 'phase', 'display_label', 'result', 'policy_version', 'client_freshness')}
-            presented['backend'] = backend.get((event.get('session_id'), event.get('observation_id'), ref))
+            presented['backend'] = (
+                backend.get((event.get('session_id'), event.get('observation_id'), ref))
+                # Facts are logged when they change, so the last ones still describe this observation.
+                or unchanged.get((event.get('session_id'), ref)))
             presentations.setdefault(ref, {})[surface] = presented
             peers = agreements.setdefault((event.get('session_id'), event.get('observation_id'), ref, event.get('client_freshness','current')), {})
             peers[surface] = (event.get('phase'), event.get('display_label'), event.get('result'))

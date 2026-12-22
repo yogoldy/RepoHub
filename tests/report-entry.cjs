@@ -53,7 +53,7 @@ async function surface(file){
   assert(!get('report-preview').hidden);assert(!get('report-send').disabled);assert(!accepted,'preview never sends');
   const preview=calls.filter(x=>x.url==='/api/reports/preview').at(-1).payload;assert.equal(preview.type,'feature');assert.equal(preview.include_diagnostics,false);
   assert.match(get('report-connection-status').textContent,/Permission to post is checked when sending/);
-  await get('report-send').onclick();assert(!accepted);assert.match(get('report-error').textContent,/Signing in does not confirm permission to post/);assert.match(get('report-error').textContent,/yogoldy\/RepoHub/);assert.match(get('report-error').textContent,/Issues: read and write/);assert.match(get('report-error').textContent,/Your draft is kept/);assert.equal(get('report-send').textContent,'Retry send');assert(!get('report-send').disabled);
+  await get('report-send').onclick();assert(!accepted);assert.match(get('report-error').textContent,/Signing in does not confirm permission to post/);assert.match(get('report-error').textContent,/public_repo scope/);assert.match(get('report-error').textContent,/Your draft is kept/);assert.equal(get('report-send').textContent,'Retry send');assert(!get('report-send').disabled);
   await get('report-connect').onclick();assert.equal(calls.filter(x=>x.url==='/api/reports/send').length,1,'checking connection does not retry denied report');
   deny=false;await get('report-send').onclick();assert(accepted);assert.equal(get('report-delivery-status').textContent,'Sent · Confirmed by GitHub');assert(get('report-send').disabled);
   const sends=calls.filter(x=>x.url==='/api/reports/send');assert.deepEqual(sends[0].payload,sends[1].payload,'retry retains the exact saved preview identity');

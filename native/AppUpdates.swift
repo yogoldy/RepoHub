@@ -76,6 +76,21 @@ enum UpdateCycleOutcome {
     }
 }
 
+enum HelperActivity {
+    case idle, busy, unavailable
+
+    static let longestAge: TimeInterval = 60
+
+    /// A backup, or a restore that a person is waiting for, comes before an update.
+    static func from(status: [String: Any]?, age: TimeInterval) -> HelperActivity {
+        guard let status = status, age <= longestAge else { return .unavailable }
+        guard let backup = status["backup"] as? [String: Any],
+              backup["running"] as? Bool == false else { return .busy }
+        let restore = (status["restore"] as? [String: Any])?["current"] as? [String: Any]
+        return restore?["state"] as? String == "running" ? .busy : .idle
+    }
+}
+
 // Sparkle handles archive authentication and replacement. This adapter owns the
 // helper shutdown boundary; a successful download alone is not an installed app.
 final class AppUpdates: NSObject {
@@ -84,6 +99,9 @@ final class AppUpdates: NSObject {
     // halfway through an update session. Quit/reopen after changing the opt-in.
     private let experimentalChannelsEnabled: Bool
     private let preferences: UserDefaults
+    /// What the app's regular status check last heard. Sparkle asks on the main thread and needs an
+    /// answer at once, so asking the helper here would freeze the panel.
+    var helperActivity: () -> HelperActivity = { .unavailable }
     #if canImport(Sparkle)
     private var controller: SPUStandardUpdaterController!
     #endif
@@ -144,40 +162,19 @@ final class AppUpdates: NSObject {
         }
     }
 
-    private func status() throws -> [String: Any] {
-        let semaphore = DispatchSemaphore(value: 0)
-        let box = StatusResult()
-        var request = URLRequest(url: application.address.appendingPathComponent("api/status"))
-        request.timeoutInterval = 3
-        URLSession.shared.dataTask(with: request) { data, response, error in
-            if error == nil, (response as? HTTPURLResponse)?.statusCode == 200, let data = data {
-                box.value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            }
-            semaphore.signal()
-        }.resume()
-        guard semaphore.wait(timeout: .now() + 4) == .success, let value = box.value else {
-            throw PackagedApplication.Failure.helperUnavailable
-        }
-        return value
-    }
-
-    /// Block an update only while an answering helper reports a backup in progress.
+    /// Block an update only while an answering helper reports work in progress.
     /// A crashed, broken or mismatched helper must not block the update that may fix it:
-    /// with no helper answering, nothing can be writing a backup.
+    /// with no helper answering, nothing can be writing a backup. A backup that started since
+    /// the last status check is safe too: stopping the helper waits for it to finish.
     private func requireIdle() throws {
-        guard let value = try? status() else {
-            record("checking", reason: "helper_unavailable")
-            return
-        }
-        guard let backup = value["backup"] as? [String: Any], backup["running"] as? Bool == false else {
+        switch helperActivity() {
+        case .idle: return
+        case .unavailable: record("checking", reason: "helper_unavailable")
+        case .busy:
             record("waiting", reason: "backup_busy")
             throw NSError(domain: "RepoHubUpdate", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "A backup is running. Check for updates after it finishes."])
+                userInfo: [NSLocalizedDescriptionKey: "A backup or restore is running. Check for updates after it finishes."])
         }
-    }
-
-    private final class StatusResult: @unchecked Sendable {
-        var value: [String: Any]?
     }
 }
 

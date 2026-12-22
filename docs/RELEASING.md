@@ -21,7 +21,7 @@ A release is one ARM64 macOS app bundle, zipped, that contains everything the ap
 
 The publisher staples the notarization ticket after building the production app. Qualification and promotion preserve the resulting ZIP bytes. Before starting the helper, the app checks bundle and manifest identity and verifies the listed resource files and symlinks against the contents of `Contents/Resources`. Settings, the workspace registry, schedules, credentials and backups live outside the bundle (app data in Application Support, backups in the chosen iCloud folder, native preferences in macOS defaults, and reporting credentials in Keychain), so replacing the app never touches them.
 
-Versions follow the build number (build 14 is 0.1.4). Tags are `repohub-v<version>-b<build>` and point at the exact source that was built (except the imported first release, whose historical tag target and original source revision require comparison with the imported release receipt). A build number is never reused, even when a draft fails.
+Versions follow the build number (build 14 is 0.1.4). Tags are `repohub-v<version>-b<build>` and point at the exact source that was built (except the imported first release, whose historical tag target and original source revision require comparison with the imported release receipt). A build number is never reused, even when a draft fails. If a Mac runs a local test build with a higher number than the last release, Sparkle would not offer it the next one: publish with `--minimum-build N`, one above the highest local build (at most 50 numbers can be skipped).
 
 ## Channels
 
@@ -38,9 +38,9 @@ Evidence is recorded on the exact candidate (same source, build and archive hash
 | --- | --- |
 | Local checks | The focused gate (`python3 tools/dev_gate.py --output "$GATE_RECEIPT"` with `GATE_RECEIPT` set to a new receipt path), a native build, and signature and notarization checks passed. This allows Dev publication. |
 | GitHub checks | The complete clean-source gate (`python3 tools/release_gate.py --require-clean`) and a successful GitHub Actions run on the same source qualify the Dev build. It stays on Dev. |
-| Installed acceptance | Stable promotion requires installed-build checks for host labels `pro` and `air` and explicit approval of the exact tag. The tooling also supports a per-tag exception requiring explicit approval and all checks for `pro`. The public release notes record the exception and identify the waived checks for `air`. |
+| Installed acceptance | Stable promotion requires installed-build checks for host labels `first` and `second` and explicit approval of the exact tag. The tooling also supports a per-tag exception requiring explicit approval and all checks for `first`. The public release notes record the exception and identify the waived checks for `second`. |
 
-The tooling currently expects two acceptance hosts labeled `pro` and `air` (see the roadmap item on making this configurable). Qualification updates the appcast proof and Dev feed. Stable promotion also changes the GitHub release title, notes, prerelease status and latest designation. The archive bytes and signature never change.
+The tooling currently expects two acceptance hosts labeled `first` and `second` (see the roadmap item on making this configurable). Qualification updates the appcast proof and Dev feed. Stable promotion also changes the GitHub release title, notes, prerelease status and latest designation. The archive bytes and signature never change.
 
 ## Steps
 
@@ -55,6 +55,12 @@ If a promotion to Stable is interrupted, rerun `channel_release.py promote` with
 ## Credentials
 
 The signing workflow takes private keys from configured secrets. Keep private signing material out of source, app resources and logs. Local publishing reads them from the macOS Keychain. The release workflows use these repository secrets, which are never printed: `REPOHUB_SPARKLE_PRIVATE_KEY`, `REPOHUB_CERTIFICATE_P12`, `REPOHUB_CERTIFICATE_PASSWORD`, `REPOHUB_SIGNING_IDENTITY`, `REPOHUB_NOTARY_KEY`, `REPOHUB_NOTARY_KEY_ID` and `REPOHUB_NOTARY_ISSUER`. The public verification key is the repository variable `REPOHUB_UPDATE_PUBLIC_KEY`.
+
+## Google Drive copies
+
+The feature needs a Google desktop client. Keep its downloaded JSON file outside the repository with mode 600, and give its path when building: `--google-client FILE` for `package_app.py` and `local_dev.py publish`, or `REPOHUB_GOOGLE_CLIENT_FILE` for the other release commands. The build receipt says `google_drive_copies: true`. **Without the file the build succeeds and the feature is hidden**, also for people who already use it, so check the receipt before publishing.
+
+Before the first release with it, and after a change to it, a person tries it once with a real account and a made-up folder: link, create a code, turn the folder on, look at the file in Google Drive, restore it in the app, restore it by hand with [the written steps](DRIVE_COPIES.md#restore-by-hand-without-repo-hub), then unlink and delete. Automatic tests use a made-up Google only.
 
 ## Rolling back
 

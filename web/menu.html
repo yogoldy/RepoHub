@@ -1,12 +1,15 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Hub — Backups</title><link rel="stylesheet" href="/menu.css"><link rel="stylesheet" href="/report.css"><script src="/repo-status.js" defer></script><script src="/diagnostics-client.js" defer></script><script src="/menu.js" defer></script><script src="/report-preview.js" defer></script><link rel="stylesheet" href="/workspace-setup.css"><script src="/workspace-setup.js" defer></script><link rel="stylesheet" href="/readiness.css"><script src="/readiness.js" defer></script></head>
 <body><main class="menu-shell">
-<header><div><p class="eyebrow">YOUR REPOS, BACKED UP</p><h1>Repository backups</h1><p id="summary">Checking your repos…</p></div><div class="header-actions">
+<header><h1 id="summary">Checking your repos…</h1><div class="header-actions">
   <button id="info" class="icon-button" type="button" aria-label="Backup information" title="Backup information" aria-haspopup="dialog" aria-controls="info-dialog">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></svg>
   </button>
 <button id="settings" class="icon-button" aria-label="Settings" title="Settings" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 3-.6 2.2-1.7 1L5 5.6 2.5 9.9l1.6 1.6v2L2.5 15 5 19.4l2.2-.6 1.7 1 .6 2.2h5l.6-2.2 1.7-1 2.2.6 2.5-4.4-1.6-1.5v-2l1.6-1.6L19 5.6l-2.2.6-1.7-1-.6-2.2Z"/><circle cx="12" cy="12.5" r="3"/></svg></button></div></header>
 <p id="notice" role="status"></p>
+<button id="issues" class="attention" type="button" aria-haspopup="dialog" hidden>
+  <span id="issues-label"></span><span aria-hidden="true">›</span>
+</button>
 <section aria-label="Repository cards">
   <div class="rail-heading">
     <span id="position">Your repos</span>
@@ -27,27 +30,29 @@
   <section id="selected-repo-surface" class="detail">
     <section id="detail" aria-label="Selected repository details" hidden></section>
   </section>
-  <section id="technical-panel" aria-label="Selected repository technical details" hidden></section>
+  <section id="technical-panel" aria-label="More about the selected repository" hidden></section>
 </div>
 <div id="repo-action-controls" class="controls">
   <button id="backup" class="action primary" type="button">
     <span class="action-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8a8 8 0 1 0 0 8m0-13v5h-5"/></svg></span>
     <span>Back up now</span>
   </button>
-  <button id="rescan" class="action primary" type="button" title="Check files and backup status without creating a backup">
+  <button id="rescan" class="action" type="button" title="Check files and backup status without creating a backup">
     <span class="action-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg></span>
     <span id="rescan-label">Rescan now</span>
   </button>
 </div>
 <div class="controls">
-  <button id="open-backups" class="action" type="button">
+  <button id="open-backups" class="action row-action" type="button">
     <span class="action-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v13H3Z"/></svg></span>
-    <span>Repository Backups</span>
+    <span>Open backup folder</span>
     <span class="action-icon backups-chevron"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></span>
   </button>
-  <button id="notifications" class="action notification-action" aria-pressed="false">
-    <span class="switch-track"><span></span></span>
-    <span>Backup notifications</span><small id="notification-caption">Checking…</small>
+  <button id="removed-folders" class="action row-action" type="button" aria-haspopup="dialog" hidden>
+    <span class="action-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v13H4ZM3 4h18v3H3Zm6 8h6"/></svg></span>
+    <span id="removed-label"></span>
+    <span id="removed-kept" class="row-value"></span>
+    <span class="action-icon backups-chevron"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></span>
   </button>
 </div>
 <footer><span id="checked">Live status · every 5 seconds</span><button id="quit" class="quiet-action">Quit</button></footer>
@@ -70,6 +75,16 @@
       </div>
     </div>
   </form>
+</dialog>
+<dialog id="list-dialog" aria-labelledby="list-title">
+  <div class="settings-toolbar">
+    <h2 id="list-title" tabindex="-1"></h2>
+    <button id="list-close" type="button" class="icon-button" aria-label="Close list"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+  </div>
+  <div class="settings-content">
+    <div id="list-rows" class="list-rows"></div>
+    <div class="settings-actions"><button id="list-open-backups" type="button" hidden>Open backup folder</button></div>
+  </div>
 </dialog>
 <dialog id="info-dialog" aria-labelledby="info-title">
   <div class="settings-toolbar">
@@ -105,7 +120,7 @@
         </section>
         <section class="things-section" aria-labelledby="things-files-title">
           <h3 id="things-files-title">What your backup includes</h3>
-          <p>RepoHub includes saved files that Git ignores and work you haven’t committed.</p>
+          <p>RepoHub includes saved files that Git ignores and work you haven’t committed. Rebuildable files are left out only where you turned that on.</p>
           <p>Choose repos from the overview, or back up one repo from its expanded details.</p>
         </section>
         <section class="things-section" aria-labelledby="things-reporting-title">
@@ -132,6 +147,9 @@
         <button type="button" id="open-setup" class="settings-row"><span><strong>Welcome &amp; backup setup</strong><small>Review sources, destination, access and schedule</small></span><span aria-hidden="true">›</span></button>
         <button type="button" id="settings-nav-schedule" class="settings-row"><span><strong>Backup schedule</strong><small>Battery and power adapter schedules</small></span><span aria-hidden="true">›</span></button>
         <button type="button" id="workspace-open" class="settings-row"><span><strong>Folders to back up</strong><small>Choose and review monitored folders</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" id="settings-nav-restore" class="settings-row"><span><strong>Restore a folder</strong><small id="restore-summary">From any saved backup</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" id="settings-nav-drive" class="settings-row" hidden><span><strong>Google Drive copies</strong><small id="drive-summary">An encrypted extra copy</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" id="settings-nav-skipping" class="settings-row"><span><strong>Rebuildable files</strong><small id="skipping-summary">Dependencies and build results</small></span><span aria-hidden="true">›</span></button>
         <button type="button" id="settings-nav-notifications" class="settings-row"><span><strong>Notifications</strong><small>Optional backup notifications</small></span><span aria-hidden="true">›</span></button>
         <button type="button" id="settings-nav-appearance" class="settings-row"><span><strong>Menu bar appearance</strong><small>Choose what the number counts</small></span><span aria-hidden="true">›</span></button>
         <button type="button" id="settings-nav-updates" class="settings-row"><span><strong>App updates</strong><small>Check for a newer version</small></span><span aria-hidden="true">›</span></button>
@@ -161,6 +179,10 @@
         <p class="settings-note">Timed and after-edit backups work independently. Off pauses timed backups. Back up now always works. An archive in progress finishes if power changes.</p>
       </section>
       <section id="settings-page-notifications" data-settings-page="notifications" hidden>
+        <button id="notifications" type="button" class="action notification-action" aria-pressed="false">
+          <span class="switch-track"><span></span></span>
+          <span>Backup notifications</span><small id="notification-caption">Checking…</small>
+        </button>
         <p id="readiness-notifications" role="status"></p>
         <p class="settings-note">Backups work without notifications. These buttons take effect immediately.</p>
         <div class="readiness-actions">
@@ -232,6 +254,36 @@
           <p id="readiness-error" role="status"></p>
         </section>
       </section>
+      <section id="settings-page-restore" data-settings-page="restore" hidden>
+        <div id="restore-page">
+          <div id="restore-current" class="list-rows" role="status"></div>
+          <h3 id="restore-label"></h3>
+          <div id="restore-list" class="list-rows"></div>
+          <p id="restore-practice" class="settings-note"></p>
+          <p id="restore-error" role="alert"></p>
+        </div>
+      </section>
+      <section id="settings-page-drive" data-settings-page="drive" hidden>
+        <div id="drive-page">
+          <div id="drive-current" class="list-rows" role="status"></div>
+          <div id="drive-body">
+            <div class="list-heading"><h3>Accounts</h3><button type="button" id="drive-link" data-command="link">Link an account</button></div>
+            <div id="drive-accounts" class="list-rows"></div>
+            <div id="drive-code" class="list-rows"></div>
+            <div id="drive-folders-heading" class="list-heading"><h3>Folders to copy</h3><button type="button" id="drive-retry" data-command="try_again" hidden>Try again</button></div>
+            <div id="drive-folders" class="list-rows"></div>
+            <div id="drive-copies" class="list-rows"></div>
+          </div>
+        </div>
+      </section>
+      <section id="settings-page-skipping" data-settings-page="skipping" hidden>
+        <div class="list-heading">
+          <h3 id="skipping-label"></h3>
+          <button type="button" id="skipping-all" hidden>Leave out in all</button>
+        </div>
+        <div id="skipping-list" class="list-rows"></div>
+        <p id="skipping-error" role="alert"></p>
+      </section>
       <section id="settings-page-outside" data-settings-page="outside" hidden>
         <p>Items this repo points to outside its own folder. Reviewing them never changes the repo's backup status.</p>
         <div id="outside-list"></div>
@@ -284,4 +336,7 @@
 <script src="/menu-appearance.js"></script>
 <script src="/update-channels.js"></script>
 <script src="/outside-items.js"></script>
+<script src="/restore.js" defer></script>
+<script src="/rebuildable.js" defer></script>
+<script src="/drive-copies.js" defer></script>
 </body></html>

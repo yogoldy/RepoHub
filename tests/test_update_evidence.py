@@ -1,13 +1,20 @@
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from diagnostic_export import export_bundle
 from diagnostics import DiagnosticLog
-from update_evidence import update_evidence
+from update_evidence import REASONS, update_evidence
 
 
 class UpdateEvidenceTests(unittest.TestCase):
+    def test_every_reason_the_app_records_is_accepted(self):
+        source = (Path(__file__).resolve().parents[1] / 'native/AppUpdates.swift').read_text()
+        recorded = set(re.findall(r'record\("[a-z]+", reason: "([a-z_]+)"\)', source))
+        self.assertIn('helper_unavailable', recorded)
+        self.assertLessEqual(recorded, REASONS)
+
     def test_only_matching_release_and_bounded_facts_are_accepted(self):
         release = {'source_revision': 'a' * 40, 'build': '10'}
         value = {**release, 'update_phase': 'failed', 'update_reason': 'sparkle_aborted'}

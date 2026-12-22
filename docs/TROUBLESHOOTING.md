@@ -67,6 +67,18 @@ RepoHub still checks every file. But Finder rewrites its `.DS_Store` view-settin
 
 A folder reached through a link (for example a `node_modules` kept on an external drive) can't be reached right now, usually because the drive is unplugged. RepoHub keeps its last backup and reports it. Reconnect the drive, open the repo’s card and choose **Rescan** followed by the repo name.
 
+## A restore did not finish
+
+The restore page says why, and nothing is left in the place you chose. **Not enough free space:** free some and press Restore again. **The download did not finish:** check the internet connection and iCloud Drive. **The backup is damaged:** the archive no longer matches its record. Don't delete it. If the folder still exists, press **Back up now** for a new backup.
+
+## A practice restore failed
+
+One backup could not be read back completely. RepoHub changes nothing by itself. If the folder still exists, press **Back up now**. If it was deleted, open the backup folder and check whether iCloud still has a good copy. The problem goes away when you delete that backup.
+
+## A Google Drive copy has a problem
+
+Your iCloud backup is not affected. [Google Drive copies](DRIVE_COPIES.md#when-a-row-says-something-else) explains each message.
+
 ## Backups don't resume after a restart
 
 After setup, RepoHub attempts login registration once if needed. Check the reported login state if it does not start at login.

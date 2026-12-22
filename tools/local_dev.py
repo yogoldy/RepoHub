@@ -251,7 +251,7 @@ def configured_helper(update=True):
     return helper
 
 
-def publish(explicit):
+def publish(explicit, google_client=None, minimum_build=None):
     require_local()
     if not explicit:
         raise LocalDevError('explicit_dev_publication_required')
@@ -290,9 +290,12 @@ def publish(explicit):
         credential_preflight(credentials)
         environment = dict(clean_environment(), **credentials,
                            REPOHUB_RELEASE_ENABLED='true', REPOHUB_RELEASE_MODE='developer_id')
+        if google_client:
+            environment['REPOHUB_GOOGLE_CLIENT_FILE'] = str(google_client.absolute())
         status('publishing_dev')
         result = subprocess.run([sys.executable, 'tools/channel_release.py', 'dev', '--publish',
-                                 '--gate-receipt', str(gate)], cwd=ROOT, env=environment,
+                                 '--gate-receipt', str(gate),
+                                 *(['--minimum-build', str(minimum_build)] if minimum_build is not None else [])], cwd=ROOT, env=environment,
                                 capture_output=True, text=True)
         # Never persist/print child output that may have encountered credentials.
         if result.returncode:
@@ -326,6 +329,10 @@ def main():
     commands.add_parser('status')
     release = commands.add_parser('publish')
     release.add_argument('--publish', action='store_true')
+    release.add_argument('--google-client', type=Path,
+                         help='Desktop client file from Google Cloud. Without it the app has no Google Drive copies')
+    release.add_argument('--minimum-build', type=int, metavar='N',
+                         help='Use this build number so that Macs running lower local test builds are offered the release')
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -335,7 +342,7 @@ def main():
             require_local()
             result = json.loads(keychain(configured_helper(update=False), 'status'))
         else:
-            result = publish(args.publish)
+            result = publish(args.publish, args.google_client, args.minimum_build)
         print(json.dumps(result, sort_keys=True))
     except (Exception, KeyboardInterrupt) as error:
         reason = error.code if isinstance(error, LocalDevError) else 'local_dev_operation_failed'

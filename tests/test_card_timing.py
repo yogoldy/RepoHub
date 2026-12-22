@@ -183,6 +183,6 @@ console.log(JSON.stringify({
         result = json.loads(subprocess.check_output(['node', '-e', script], cwd=root,
             input=json.dumps(self.repo), text=True,
             env={**os.environ, 'TZ': 'UTC', 'LC_ALL': 'en_US.UTF-8'}))
-        self.assertEqual(result['full'], 'Next scheduled check due: Oct 17, 11:00 PM · in 3 min')
+        self.assertEqual(result['full'], 'Next check in 3 min')
         self.assertEqual(result['today'], 'Next check 11:00pm')
         self.assertEqual(result['tomorrow'], 'Next check Oct 17, 11:00pm')

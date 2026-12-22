@@ -154,7 +154,7 @@ function change(id, value) {
   assert(html.indexOf('id="settings-close"') < html.indexOf('id="settings-content"'));
   assert(html.indexOf('id="settings-content"') < html.indexOf('id="settings-form"'));
   const rows = [...html.matchAll(/id="(settings-nav-[^"]+|workspace-open)" class="settings-row"/g)].map(m => m[1]);
-  assert.equal(rows.length, 7);
+  assert.equal(rows.length, 10);
   assert.equal(rows.at(-1), 'settings-nav-access');
   console.log('Actual settings controller: explicit save, discard/Escape, failed and duplicate saves, and revision-checked inheritance passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

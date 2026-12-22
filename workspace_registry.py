@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import threading
+import unicodedata
 import stat
 import os
 import errno
@@ -11,12 +12,15 @@ import sys
 import ctypes
 from functools import lru_cache
 
+RESTORES_NAME = 'Repo Hub Restores'  # Restored copies go here and are never monitored as repos of their own.
+
 class SourceIdentityChanged(OSError):
     def __init__(self):
         super().__init__(errno.ESTALE, 'Folder identity changed. Review and save the folder selection to approve this source.')
 
 
 @lru_cache(maxsize=1)
+
 def foundation():
     cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
     cf.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_bool]
@@ -96,16 +100,46 @@ def overlaps(a, b):
             or any(same_location(b, p) for p in a.parents))
 
 
+def definitely_deleted(path):
+    """True only when macOS says the folder does not exist and its storage is present."""
+    path = Path(path)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        parts = path.parts
+        # Anything directly on /Volumes, or below an unmounted volume, may come back.
+        if len(parts) > 2 and parts[1] == 'Volumes':
+            return len(parts) > 3 and os.path.ismount(os.path.join('/', parts[1], parts[2]))
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def missing_parent(path):
+    """The highest folder above this one that is gone, when that is why this one is missing."""
+    for parent in reversed(Path(path).parents):
+        try:
+            os.lstat(parent)
+        except FileNotFoundError:
+            return str(parent)
+        except OSError:
+            return None
+    return None
+
+
 class WorkspaceRegistry:
     def __init__(self, path, legacy_home, protected, writer, initial_source=None):
         self.path = Path(path)
         self.protected = tuple(Path(p).resolve() for p in protected)
         self.writer = writer
         self.lock = threading.RLock()
+        self.value = None
+        self.home_state = None  # 'accessible', 'unavailable', 'blocked' or 'changed' in repo-home mode.
         if self.path.is_symlink():
             raise ValueError('Unsafe workspace registry')
         if self.path.exists():
-            self.value = self.validate(json.loads(self.path.read_text()))
+            self.value = self.validate(json.loads(self.path.read_text()), saved=True)
         else:
             home = canonical(str(legacy_home)) if legacy_home is not None else None
             if home is None:
@@ -124,7 +158,8 @@ class WorkspaceRegistry:
         if any(overlaps(path, other) for other in self.protected):
             raise ValueError('Sources must not overlap backup or application-state folders')
 
-    def validate(self, value):
+    def validate(self, value, saved=False):
+        """Check a selection. A saved one may name a home that has moved since; discover() reports that."""
         if not isinstance(value, dict) or set(value) != {'schema_version', 'source', 'workspaces'} or type(value['schema_version']) is not int or value['schema_version'] != 1:
             raise ValueError('Invalid workspace registry')
         source = value['source']
@@ -135,7 +170,9 @@ class WorkspaceRegistry:
                 raise ValueError('Invalid repo-home configuration')
             home = canonical(source['home'])
             if str(home) != source['home']:
-                raise ValueError('Repo home has changed its canonical location')
+                if not saved:
+                    raise ValueError('Repo home has changed its canonical location')
+                home = Path(source['home'])
             self.safe_source(home)
             if 'identity' in source:validate_identity(source['identity'])
         elif set(source) != {'mode'}:
@@ -169,33 +206,45 @@ class WorkspaceRegistry:
     def discover(self, value):
         value = json.loads(json.dumps(value))
         if value['source']['mode'] != 'home':
+            self.home_state = None
             return self.bind_accessible(value)
         home = Path(value['source']['home'])
-        if not home.exists():
-            return self.bind_accessible(value)  # Keep missing sources visible; do not erase identity.
-        if home.resolve() != home or not home.is_dir():
-            raise ValueError('Repo home is unavailable or has changed location')
+        self.home_state = 'unavailable'
         try:
+            if not home.exists():
+                os.lstat(home)  # Tells a missing home from one that macOS won't let us see.
+                return self.bind_accessible(value)
+            if home.resolve() != home or not home.is_dir():
+                self.home_state = 'changed'  # For example moved, with a link left in its place.
+                return value
             identity = source_identity(home)
             if 'identity' in value['source'] and value['source']['identity'] != identity:
+                self.home_state = 'changed'
                 return value  # Do not discover children of a substituted home.
             value['source']['identity'] = identity
-        except OSError:
-            return self.bind_accessible(value)
+        except OSError as error:
+            if isinstance(error, PermissionError):
+                self.home_state = 'blocked'
+            return self.bind_accessible(value)  # Keep missing sources visible; do not erase identity.
         by_path = {row['path']: row for row in value['workspaces']}
         ids = {row['id'] for row in value['workspaces']}
         try:
             children = sorted(home.iterdir(), key=lambda p: str(p).lower())
-        except OSError:
+        except OSError as error:
+            if isinstance(error, PermissionError):
+                self.home_state = 'blocked'
             return self.bind_accessible(value)
+        self.home_state = 'accessible'
         for path in children:
-            if path.name.startswith('.') or path.is_symlink() or not path.is_dir():
+            if path.name.startswith('.') or path.name == RESTORES_NAME or path.is_symlink() or not path.is_dir():
                 continue
-            self.safe_source(path)
-            row = by_path.get(str(path))
+            row = by_path.get(str(path)) or self.respelled(path, by_path)
             if row:
-                row['active'] = True
+                if not row['active']:
+                    self.safe_source(path)
+                    row['active'] = True
             else:
+                self.safe_source(path)
                 key = workspace_id(path.name)
                 if key in ids:
                     key = workspace_id(str(path))
@@ -203,7 +252,58 @@ class WorkspaceRegistry:
                     raise ValueError('Workspace identity collision')
                 row = {'id': key, 'path': str(path), 'active': True}
                 value['workspaces'].append(row); ids.add(key)
-        return self.validate(self.bind_accessible(value))
+        self.retire_deleted(value, home, identity)
+        value = self.bind_accessible(value)
+        return value if value == self.value else self.validate(value)
+
+    @staticmethod
+    def respelled(path, by_path):
+        """The saved entry for a folder whose name changed only in letter case or accent encoding.
+
+        macOS treats both spellings as one folder. A second entry would overlap the first and
+        make the whole selection invalid, which stops every backup.
+        """
+        spelling = unicodedata.normalize('NFC', str(path)).casefold()
+        return next((row for saved, row in by_path.items()
+                     if unicodedata.normalize('NFC', saved).casefold() == spelling
+                     and same_location(Path(saved), path)), None)
+
+    @staticmethod
+    def retire_deleted(value, home, identity):
+        """Stop monitoring folders deleted from a readable home; keep their identity and backup.
+
+        Only a definite "does not exist" counts. An unmounted drive, an unreadable folder or a
+        home that changed while it was being read proves nothing, so those stay monitored and
+        keep reporting a problem.
+        """
+        deleted = [row for row in value['workspaces'] if row['active'] and definitely_deleted(row['path'])]
+        if not deleted:
+            return
+        try:
+            if source_identity(home) != identity:
+                return
+        except OSError:
+            return
+        for row in deleted:
+            row['active'] = False
+
+    def removed(self):
+        """Folders of the monitored home that are gone from disk, for showing their kept backups."""
+        with self.lock:
+            if self.home_state != 'accessible':
+                return []
+            return [{'id': row['id'], 'name': Path(row['path']).name, 'path': row['path']}
+                    for row in self.value['workspaces'] if not row['active'] and definitely_deleted(row['path'])]
+
+    def folder_restored(self, key, path):
+        """The app itself just put this folder back at the person's request, so it needs no review."""
+        with self.lock:
+            value = json.loads(json.dumps(self.value))
+            for row in value['workspaces']:
+                if row['id'] == key and row['path'] == str(path):
+                    row['identity'] = source_identity(Path(path))
+                    self.writer(self.path, value)
+                    self.value = value
 
     def bind_accessible(self, value):
         for row in value['workspaces']:
@@ -249,7 +349,8 @@ class WorkspaceRegistry:
             if not home.is_dir():
                 raise ValueError('Choose an accessible repo-home folder')
             selected = {'mode': 'home', 'home': str(home), 'identity':source_identity(home)}
-            paths = [p for p in sorted(home.iterdir()) if p.is_dir() and not p.is_symlink() and not p.name.startswith('.')]
+            paths = [p for p in sorted(home.iterdir()) if p.is_dir() and not p.is_symlink() and not p.name.startswith('.')
+                     and p.name != RESTORES_NAME]
         elif mode == 'manual' and set(source) == {'mode', 'paths'} and isinstance(source['paths'], list):
             selected = {'mode': 'manual'}
             paths = []

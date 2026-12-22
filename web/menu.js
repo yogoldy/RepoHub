@@ -72,15 +72,16 @@ function render(){
     if (waiting === repos.length) {
       summary = `Waiting for fresh status · ${repos.length} ${repos.length === 1 ? 'repo' : 'repos'}`;
     } else {
-      summary = `${ready} of ${repos.length} repos backed up to iCloud`;
+      summary = ready === repos.length && ready > 1 ? `All ${ready} repos backed up to iCloud`
+        : `${ready} of ${repos.length} repos backed up to iCloud`;
       if (waiting) summary += ` · ${waiting} awaiting fresh checks`;
     }
   }
   $('#summary').textContent = summary;
   $('#backup').disabled=!!menuState.backup?.running;
-  $('#backup').lastElementChild.textContent=menuState.backup?.running?'Backing up…':'Back up now';
-  const problems=menuState.problems||[];
-  $('#notice').textContent=menuState.backup?.running?`Backing up ${menuState.backup.current_repo||'your repos'}…`:problems.length?`${problems.length} backup issue${problems.length===1?'':'s'} need attention.`:repos.some(r=>r.health?.fresh!==true)?'Waiting for fresh status checks.':'';
+  $('#notice').textContent=menuState.backup?.running?`Backing up ${menuState.backup.current_repo||'your repos'}…`:'';
+  renderLists();
+  $('#restore-summary').textContent = window.RepoHubRestore?.practiceLine(menuState.restore?.practice) || 'From any saved backup';
   const grid = $('#cards');
   const existing = new Map([...grid.querySelectorAll('.repo-card')].map(
     button => [button.dataset.repoId, button]));
@@ -168,7 +169,7 @@ function arrangeRepoCards(slots) {
   if (!slots.length) {
     const empty = document.createElement('p');
     empty.className = 'empty';
-    empty.textContent = 'Repos will appear here when added to your repos folder.';
+    empty.textContent = 'The folders you choose appear here.';
     desired.unshift(empty);
   }
   // Move only nodes whose position changed, preserving focus on unchanged cards.
@@ -210,35 +211,19 @@ function renderDetail(presentation) {
   const schedule = RepoStatus.describeSchedule(repo, menuState.power_source);
   const timing = presentation?.timing || RepoStatus.timing(repo, menuState.backup, clientFreshness);
   const outsideLine = outsideSummary(repo.outside, repo.included_folders);
+  const backupLine = RepoStatus.backupLine(repo, state, timing);
   const markup = `
     <p class="detail-context">${escape(repo.name)}</p>
     <h2 class="status-headline" data-category="${state.category}">${escape(state.headline)}</h2>
-    <p class="status-explanation" data-category="${state.category}">${escape(state.detail)}</p>
+    ${state.category === 'failure' ? `<p class="status-explanation" data-category="failure">${escape(state.detail)}</p>` : ''}
+    ${backupLine ? `<p class="backup-line">${escape(backupLine)}</p>` : ''}
     ${progress}${retry}
-    ${sourceAvailable(repo) ? '' : `<div class="missing-source-guidance">
-      <p>This folder is unavailable. If you moved or deleted it, review your monitored folders.
-      Existing backups are retained. If its storage is disconnected, reconnect it and rescan.</p>
-      <button id="review-missing-source" type="button">Review monitored folders</button>
-    </div>`}
-    <div id="backup-timing" class="backup-timing" data-receipt="${escape(JSON.stringify(timing.receipt))}">
-      <dl class="backup-facts" aria-label="Latest backup">
-        <dt>Where:</dt><dd>${escape(timing.locationLabel)}</dd>
-        <dt>When:</dt><dd>${timing.createdLabel !== 'Unavailable' && timing.createdLabel !== 'Not yet'
-          ? `<time datetime="${escape(timing.receipt.created_at)}" title="Backup creation time">${escape(timing.createdLabel)}</time>`
-          : escape(timing.createdLabel)}</dd>
-      </dl>
-      <p class="next-backup">${escape(timing.nextLine)}</p>
-      ${timing.inclusionLine ? `<p class="backup-inclusion">${escape(timing.inclusionLine)}</p>` : ''}
-    </div>
-    <button id="repo-schedule" class="repo-schedule" aria-label="Schedule for ${escape(repo.name)}">
-      <span class="schedule-copy"><strong>${escape(schedule.label)}</strong>
-        <small>${escape(schedule.detail)}</small></span><span aria-hidden="true">›</span>
-    </button>
-    ${outsideLine ? `<button id="outside-review" type="button" class="repo-schedule" aria-label="Review items outside ${escape(repo.name)}">
-      <span class="schedule-copy"><strong>Outside this folder</strong>
-        <small>${escape(outsideLine)}</small></span><span aria-hidden="true">›</span>
-    </button>` : ''}
-    <button id="report-status" type="button" class="report-status">Report this status</button>`;
+    ${sourceAvailable(repo) ? '' : `<button id="review-missing-source" class="repo-schedule" type="button">
+      <span>Review folders to back up</span><span aria-hidden="true">›</span></button>`}
+    <button id="repo-schedule" class="repo-schedule" data-receipt="${escape(JSON.stringify(timing.receipt))}" aria-label="Schedule for ${escape(repo.name)}">
+      <span class="schedule-copy"><strong class="next-backup">${escape(timing.nextLine)}</strong>
+        <small>${escape(schedule.label + ' · ' + schedule.detail)}</small></span><span aria-hidden="true">›</span>
+    </button>`;
   if ($('#detail').innerHTML !== markup) {
     const focused = $('#detail').contains(document.activeElement) ? document.activeElement.id : null;
     $('#detail').innerHTML = markup;
@@ -246,14 +231,32 @@ function renderDetail(presentation) {
   }
   const technicalMarkup = `
     <details id="technical-details" data-repo-id="${escape(repo.id)}" ${technicalOpen.has(repo.id) ? 'open' : ''}>
-      <summary id="technical-toggle">Technical details</summary>
-      <p class="technical-explanation" data-category="${state.category}">${escape(state.technicalDetail)}</p>
+      <summary id="technical-toggle">More</summary>
+      ${state.category === 'failure' ? '' : `<p class="technical-explanation">${escape(state.detail)}</p>`}
+      ${state.technicalDetail === state.detail && state.category !== 'failure' ? ''
+        : `<p class="technical-explanation">${escape(state.technicalDetail)}</p>`}
+      ${timing.inclusionLine ? `<p class="technical-explanation">${escape(timing.inclusionLine)}</p>` : ''}
       <div class="facts">
-        <div class="fact"><small>Hashes last checked</small>${when(repo.verification?.checked_at)}</div>
-        <div class="fact"><small>Upload last checked</small>${when(cloud.checked_at)}</div>
-        <div class="fact"><small>Archive size</small>${bytes(repo.last_backup?.archive_bytes)}</div>
+        <div class="fact"><small>Backup created</small>${escape(timing.createdLabel)}</div>
+        <div class="fact"><small>Saved in</small>${escape(timing.locationLabel)}</div>
+        <div class="fact"><small>Size</small>${bytes(repo.last_backup?.archive_bytes)}</div>
+        ${leftOut(repo) ? `<div class="fact"><small>Left out</small>${escape(leftOut(repo))}</div>` : ''}
+        <div class="fact"><small>Files compared</small>${when(repo.verification?.checked_at)}</div>
+        <div class="fact"><small>Upload checked</small>${when(cloud.checked_at)}</div>
       </div>
       ${repo.health?.fresh !== true ? `<p>${escape((repo.health?.reasons || ['Fresh evidence unavailable']).join(' · '))}</p>` : ''}
+      ${outsideLine ? `<button id="outside-review" type="button" class="repo-schedule" aria-label="Review items outside ${escape(repo.name)}">
+        <span class="schedule-copy"><strong>Outside this folder</strong>
+          <small>${escape(outsideLine)}</small></span><span aria-hidden="true">›</span>
+      </button>` : ''}
+      ${window.RepoHubRebuildable?.detail(repo.id) || ''}
+      ${window.RepoHubDrive?.detail(repo.id) || ''}
+      ${repo.last_backup ? `<button id="restore-repo" type="button" class="repo-schedule">
+        <span>Restore this backup</span><span aria-hidden="true">›</span>
+      </button>` : ''}
+      <button id="report-status" type="button" class="repo-schedule">
+        <span>Report a problem with this status</span><span aria-hidden="true">›</span>
+      </button>
     </details>
 `;
   const technicalPanel = $('#technical-panel');
@@ -266,11 +269,14 @@ function renderDetail(presentation) {
   technicalDetails.ontoggle = () => {
     // Ignore a queued toggle from a panel replaced after selecting another repo.
     if (!technicalDetails.isConnected) return;
-    if (technicalDetails.open) technicalOpen.add(repo.id);
-    else technicalOpen.delete(repo.id);
+    if (technicalDetails.open) {
+      if (!technicalOpen.has(repo.id)) void window.RepoHubRebuildable?.measure(repo.id);
+      technicalOpen.add(repo.id);
+    } else technicalOpen.delete(repo.id);
   };
   $('#repo-schedule').onclick = () => openSettings(repo.id);
-  if ($('#outside-review')) $('#outside-review').onclick = () => openOutside(repo.id);
+  if ($('#outside-review')) $('#outside-review').onclick = () => openRepoPage('outside', repo.id);
+  if ($('#restore-repo')) $('#restore-repo').onclick = () => openRepoPage('restore', repo.id);
   if ($('#review-missing-source')) $('#review-missing-source').onclick = () => $('#workspace-open').click();
   $('#report-status').onclick = () => {
     if (window.RepoHubReports) void window.RepoHubReports.openStatus(state);
@@ -290,6 +296,11 @@ function renderDetail(presentation) {
     }
   };
 }
+function leftOut(repo) {
+  const items = repo.last_backup?.left_out || [];
+  return items.length ? [...new Set(items.map(item => item.path.split('/').at(-1)))].join(', ') + ' · '
+    + bytes(items.reduce((sum, item) => sum + item.bytes, 0)) : '';
+}
 function outsideSummary(outside, included) {
   if (!outside || outside.state === 'unavailable') return '';
   const plural = (count, word) => count + ' ' + word + (count === 1 ? '' : 's');
@@ -298,10 +309,10 @@ function outsideSummary(outside, included) {
     + (included && included.included ? ' (' + included.included + ' included)' : ''));
   if (outside.checkouts) parts.push(plural(outside.checkouts, 'linked checkout')
     + (included && included.checkouts ? ' (included)' : ''));
-  if (included && included.kept) parts.push(included.kept + ' kept after removal');
-  if (outside.removed_checkouts) parts.push(plural(outside.removed_checkouts, 'removed checkout'));
+  // A deleted checkout matters here only through the backup that is still kept of it.
+  if (included && included.kept) parts.push(plural(included.kept, 'old backup') + ' kept for 30 days');
   if (outside.reinstall) parts.push(plural(outside.reinstall, 'tool link'));
-  return parts.length ? parts.join(' · ') + ' · Review' : '';
+  return parts.join(' · ');
 }
 function selectRepo(id) {
   const closing = selectedId === id;
@@ -323,6 +334,75 @@ $('#all-repos').onclick = () => {
   selectRepo(selectedId);
   selectedButton?.focus({preventScroll: true});
 };
+// What the panel can do about each kind of problem; the helper names the kind.
+const issueActions = {
+  show: {label: 'Open', run: issue => showRepo(issue.repo_id)},
+  folders: {label: 'Review folders', run: () => $('#workspace-open').click()},
+  access: {label: 'Check access', run: () => window.RepoHubSettings.openAccess()},
+  rescan: {label: 'Rescan', run: () => chooseRepoAction('scan')},
+  backup: {label: 'Back up', run: () => chooseRepoAction('backup')},
+  backups: {label: 'Open backups', run: () => nativeAction('openBackups')},
+};
+let openList = null;
+function issueRows() {
+  return (menuState.problems || []).map((issue, index) => {
+    const action = issueActions[issue.action] || issueActions.rescan;
+    return {key: String(index), name: issue.name, detail: issue.detail, action: action.label,
+      run: () => { $('#list-dialog').close(); action.run(issue); }};
+  });
+}
+function removedRows() {
+  return (menuState.removed || []).map((folder, index) => {
+    const created = folder.backup_location?.created_at;
+    const saved = {cloud_confirmed: 'In iCloud', local: 'On this Mac'}[folder.backup_location?.state];
+    return {key: String(index), name: folder.name, action: 'Restore',
+      run: () => { $('#list-dialog').close(); void openRepoPage('restore', folder.id); },
+      detail: [created && 'Backup from ' + when(created), bytes(folder.archive_bytes), saved].filter(Boolean).join(' · ')};
+  });
+}
+function renderLists() {
+  const issues = (menuState.problems || []).length;
+  const removed = (menuState.removed || []).length;
+  $('#issues').hidden = !issues;
+  $('#issues-label').textContent = issues === 1 ? '1 needs attention' : issues + ' need attention';
+  $('#removed-folders').hidden = !removed;
+  $('#removed-label').textContent = removed === 1 ? '1 deleted folder' : removed + ' deleted folders';
+  $('#removed-kept').textContent = removed === 1 ? 'Backup kept' : 'Backups kept';
+  if (!openList) return;
+  const rows = openList === 'issues' ? issueRows() : removedRows();
+  if (!rows.length) { $('#list-dialog').close(); return; }
+  $('#list-title').textContent = openList === 'issues' ? $('#issues-label').textContent
+    : 'Deleted folders · backups kept';
+  $('#list-open-backups').hidden = openList !== 'removed';
+  const markup = rows.map(row => {
+    const text = `<span><strong>${escape(row.name)}</strong><small>${escape(row.detail)}</small></span>`;
+    return row.run ? `<button type="button" class="settings-row" data-row="${row.key}">${text}
+      <span class="row-action-label">${escape(row.action)}</span></button>`
+      : `<div class="settings-row">${text}<small class="row-value">${escape(row.value)}</small></div>`;
+  }).join('');
+  if ($('#list-rows').innerHTML !== markup) $('#list-rows').innerHTML = markup;
+  $('#list-rows').onclick = event => {
+    const key = event.target.closest('.settings-row')?.dataset.row;
+    rows.find(row => row.key === key)?.run?.();
+  };
+}
+function showList(kind) {
+  openList = kind;
+  renderLists();
+  $('#list-dialog').showModal();
+  $('#list-title').focus();
+}
+function showRepo(id) {
+  if (selectedId !== id) selectRepo(id);
+  const card = [...$('#cards').querySelectorAll('.repo-card')].find(node => node.dataset.repoId === id);
+  card?.scrollIntoView({behavior: motion(), block: 'nearest', inline: 'start'});
+  card?.focus({preventScroll: true});
+}
+$('#issues').onclick = () => showList('issues');
+$('#removed-folders').onclick = () => showList('removed');
+$('#list-open-backups').onclick = () => nativeAction('openBackups');
+$('#list-close').onclick = () => $('#list-dialog').close();
+$('#list-dialog').addEventListener('close', () => { openList = null; });
 function updatePosition() {
   if (!menuState) return;
   const rail = $('#cards');
@@ -372,6 +452,8 @@ $('#repo-expansion').addEventListener('keydown', event => {
   event.preventDefault();
 });
 function unreachable(message,reason='request_failed'){clientFreshness=reason;if(observedMenuState){menuState=RepoDiagnostics.displayState(observedMenuState,reason);render();}$('#backup').disabled=true;$('#notice').textContent=message;$('#checked').textContent='Waiting for fresh checks · reconnecting';}
+// The panel shows what it last knew when it opens. If that is old and no answer comes at once, say so.
+function catchUp(){if(document.hidden)return;void load();setTimeout(()=>{if(Date.now()-lastResponseAt>20000)unreachable('Waiting for the local helper. Retrying automatically.','cache_expired');},1000);}
 async function load(){if(loading)return;loading=true;try{observedMenuState=await api('/api/status');clientFreshness='current';menuState=observedMenuState;lastResponseAt=Date.now();render();}catch(e){unreachable('Waiting for the local helper. Retrying automatically.',e.name==='AbortError'?'response_timeout':'request_failed');}finally{loading=false;}}
 // Capture the controls once: moving this group makes the action's scope visible.
 const repoActionControls = $('#repo-action-controls');
@@ -388,8 +470,10 @@ function placeRepoActions() {
     if (repo) target.append(repoActionControls);
     else target.insertBefore(repoActionControls, $('#repo-expansion').nextSibling);
   }
-  $('#backup').lastElementChild.textContent = repo ? 'Back up ' + repo.name : 'Back up…';
-  $('#rescan-label').textContent = repo ? 'Rescan ' + repo.name : 'Rescan…';
+  $('#backup').lastElementChild.textContent = repo ? 'Back up now' : 'Back up…';
+  $('#rescan-label').textContent = repo ? 'Rescan' : 'Rescan…';
+  $('#backup').setAttribute('aria-label', repo ? 'Back up ' + repo.name + ' now' : 'Back up repos');
+  $('#rescan').setAttribute('aria-label', repo ? 'Rescan ' + repo.name : 'Rescan repos');
   $('#backup').disabled = actionPending || actionChoosing || !!menuState?.backup?.running || !!repo && !sourceAvailable(repo);
   $('#rescan').disabled = actionPending || actionChoosing;
 }
@@ -480,7 +564,8 @@ let activeSettingsPage = 'home';
 function showSettingsPage(page) {
   const titles = {home: 'Settings', schedule: 'Backup schedule', notifications: 'Notifications',
     appearance: 'Menu bar appearance', updates: 'App updates',
-    help: 'Help & diagnostics', access: 'Access & permissions', outside: 'Outside this folder'};
+    help: 'Help & diagnostics', access: 'Access & permissions', outside: 'Outside this folder',
+    restore: 'Restore a folder', skipping: 'Rebuildable files', drive: 'Google Drive copies'};
   if (!(page in titles)) return;
   activeSettingsPage = page;
   for (const name of Object.keys(titles)) {
@@ -489,7 +574,8 @@ function showSettingsPage(page) {
   }
   const repoName = menuState?.repos?.find(row => row.id === settingsRepo)?.name || 'Repository';
   $('#settings-title').textContent = settingsRepo && page === 'schedule' ? 'Schedule · ' + repoName
-    : settingsRepo && page === 'outside' ? 'Outside · ' + repoName : titles[page];
+    : settingsRepo && page === 'outside' ? 'Outside · ' + repoName
+    : settingsRepo && page === 'restore' ? 'Restore · ' + repoName : titles[page];
   $('#settings-back').hidden = page === 'home';
   const backLabel = settingsRepo ? 'Back to backups' : 'Back to Settings';
   $('#settings-back-label').textContent = backLabel;
@@ -499,6 +585,9 @@ function showSettingsPage(page) {
   $('#settings-title').focus();
   if (page === 'appearance') void window.RepoHubMenuAppearance?.open();
   if (page === 'outside') void window.RepoHubOutside?.open(settingsRepo);
+  if (page === 'restore') void window.RepoHubRestore?.open(settingsRepo);
+  if (page === 'skipping') void window.RepoHubRebuildable?.open();
+  if (page === 'drive') window.RepoHubDrive?.open();
   if (page === 'updates') {
     const native = !!window.webkit?.messageHandlers?.repoHub;
     $('#check-updates').disabled = !native;
@@ -607,6 +696,8 @@ async function leaveSettingsPage() {
   if (activeSettingsPage === 'outside') {
     return await window.RepoHubOutside?.leave() ?? true;
   }
+  if (activeSettingsPage === 'restore') return window.RepoHubRestore?.leave() ?? true;
+  if (activeSettingsPage === 'skipping') return window.RepoHubRebuildable?.leave() ?? true;
   return leaveSchedule();
 }
 
@@ -680,7 +771,8 @@ async function openSettings(repoId = null, page = 'home') {
     return false;
   }
 }
-async function openOutside(repoId) {
+/** Open one page about one repo directly, without the settings sections around it. */
+async function openRepoPage(page, repoId) {
   if ($('#settings-dialog').open) {
     if ($('#settings-form').hidden) {
       if (!await window.RepoHubWorkspaces?.close(false)) return false;
@@ -691,14 +783,14 @@ async function openOutside(repoId) {
   $('#settings-form').hidden = false;
   $('#workspace-form').hidden = true;
   if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
-  showSettingsPage('outside');
+  showSettingsPage(page);
   return true;
 }
 $('#settings').onclick = () => openSettings();
 $('#settings-close').onclick = closeSettings;
 $('#settings-cancel').onclick = settingsBack;
 $('#settings-back').onclick = settingsBack;
-for (const page of ['schedule', 'notifications', 'appearance', 'updates', 'help', 'access']) {
+for (const page of ['schedule', 'restore', 'drive', 'skipping', 'notifications', 'appearance', 'updates', 'help', 'access']) {
   $('#settings-nav-' + page).onclick = () => page === 'schedule'
     ? openSettings(null, 'schedule') : showSettingsPage(page);
 }
@@ -747,8 +839,11 @@ window.RepoHubSettings = {
     $('#settings-title').focus();
   },
 };
-window.addEventListener('resize',updatePosition);setInterval(()=>{if(lastResponseAt&&Date.now()-lastResponseAt>20000)unreachable('Waiting for the local helper. Retrying automatically.','cache_expired');},5000);
-(async()=>{try{sessionToken=(await api('/api/session')).token;}catch(e){/* Read status still works; writes acquire a fresh token when needed. */}await load();setInterval(load,5000);})();
+window.addEventListener('resize',updatePosition);setInterval(()=>{if(!document.hidden&&lastResponseAt&&Date.now()-lastResponseAt>20000)unreachable('Waiting for the local helper. Retrying automatically.','cache_expired');},5000);
+(async()=>{try{sessionToken=(await api('/api/session')).token;}catch(e){/* Read status still works; writes acquire a fresh token when needed. */}await load();
+  // A closed panel has nobody to show a status to; it catches up as soon as it opens.
+  setInterval(()=>{if(!document.hidden)void load();},5000);
+  document.addEventListener('visibilitychange',catchUp);})();
 
 $('#connect-github').onclick=()=>nativeAction('connectGitHub');
 

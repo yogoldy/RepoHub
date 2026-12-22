@@ -1,4 +1,5 @@
 """Included linked folders are separate verified archives that count toward Backed up."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -179,6 +180,67 @@ class IncludedFolderTests(unittest.TestCase):
         self.assertFalse(Path(old).exists())
         self.assertEqual(sha256(new), current['linked']['node_modules']['sha256'])
         self.assertTrue(Path(current['archive']).exists())
+
+    def test_folder_archive_made_before_the_repo_backup_fails_is_kept_and_not_repeated(self):
+        import repohub
+        self.include()
+        self.hub.backup()
+        before = copy.deepcopy(self.hub.index[self.key])
+        (self.outside / 'package.js').write_text('changed outside')
+        (self.repo / 'work.txt').write_text('changed inside')
+        real = repohub.snapshot
+
+        def fails_for_repo(root, *args, **kwargs):
+            if Path(root).name == 'Example':
+                raise repohub.SourceChanged('busy')
+            return real(root, *args, **kwargs)
+        folder = Path(before['linked']['node_modules']['archive']).parent
+        with patch('repohub.snapshot', fails_for_repo):
+            self.hub.backup()
+            recorded = copy.deepcopy(self.linked())
+            self.assertNotEqual(recorded['archive'], before['linked']['node_modules']['archive'])
+            self.assertEqual(self.hub.index[self.key]['archive'], before['archive'])
+            self.hub.backup()
+        self.assertEqual(self.linked()['archive'], recorded['archive'], 'A retry reuses the verified folder archive')
+        self.assertEqual(len(list(folder.glob('*.tar.gz'))), 2, 'The uploaded copy stays beside its replacement')
+        saved = json.loads((self.base / 'state/backups.json').read_text())
+        self.assertEqual(saved[self.key]['linked']['node_modules']['archive'], recorded['archive'])
+
+    def test_folder_archive_is_not_repeated_while_the_very_first_backup_keeps_failing(self):
+        import repohub
+        self.include()
+        self.hub.index.pop(self.key, None)
+        real, made = repohub.snapshot, []
+
+        def fails_for_repo(root, *args, **kwargs):
+            if Path(root).name == 'Example':
+                raise OSError(28, 'No space left on device')
+            made.append(Path(root).name)
+            return real(root, *args, **kwargs)
+        with patch('repohub.snapshot', fails_for_repo):
+            for _ in range(3):
+                self.hub.backup(keys=[self.key])
+        self.assertEqual(made.count(self.outside.name), 1)
+        self.assertNotIn(self.key, self.hub.index, 'A repo without a complete backup is never listed as backed up')
+        reopened = repohub.Hub(self.hub.config)
+        with patch('repohub.snapshot', fails_for_repo):
+            reopened.backup(keys=[self.key])
+        self.assertEqual(made.count(self.outside.name), 1, 'Also not after a restart')
+        reopened.backup(keys=[self.key])
+        self.assertTrue(Path(reopened.index[self.key]['linked']['node_modules']['archive']).is_file())
+        self.assertEqual(json.loads((self.base / 'state/first-attempts.json').read_text()), {})
+
+    def test_failed_repo_backup_starts_no_deletion_countdown(self):
+        import repohub
+        self.include()
+        self.hub.backup()
+        (self.repo / 'node_modules').unlink()
+        with patch('repohub.snapshot', side_effect=RuntimeError('disk trouble')):
+            self.hub.backup()
+        self.assertIn('node_modules', self.hub.index[self.key]['linked'])
+        self.assertNotIn('removed', self.hub.index[self.key])
+        self.hub.backup()
+        self.assertIn('keep_until', self.hub.index[self.key]['removed']['linked:node_modules'])
 
     def test_unsafe_or_duplicate_inclusions_are_refused(self):
         other = self.repos / 'Other'

@@ -65,6 +65,7 @@ class DiagnosticLog:
         self.app_version = DEFAULT_APP_VERSION
         self.lock = threading.RLock()
         self.active = None
+        self.checked_at, self.checked_bytes = None, 0  # The last look at the folder, plus what was written since.
         self.sequence = 0
         self.written = self.failed = self.dropped = 0
         self.last_error = None
@@ -90,6 +91,11 @@ class DiagnosticLog:
         return sorted(result, key=lambda item: (item[1].st_mtime_ns, item[0].name))
 
     def _prune(self, now, pending):
+        """Keep the folder within its limits. Lists it once a minute, when it could be full, or for a new file."""
+        self.checked_bytes += pending
+        if (self.active is not None and self.checked_at is not None and 0 <= now - self.checked_at < 60
+                and self.checked_bytes <= self.total_bytes):
+            return
         files = self._files()
         total = sum(info.st_size for _, info in files)
         for path, info in files:
@@ -98,6 +104,7 @@ class DiagnosticLog:
                 total -= info.st_size
                 if path == self.active:
                     self.active = None
+        self.checked_at, self.checked_bytes = now, total + pending
 
     def set_app_version(self, version):
         """Record the running app's version on later events; ignore anything that isn't x.y.z."""

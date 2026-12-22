@@ -16,9 +16,11 @@ import signal
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import threading
 import time
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as StandardThreadingHTTPServer
 from socketserver import TCPServer
@@ -31,15 +33,25 @@ from diagnostic_export import allow_app_version
 from update_evidence import update_evidence
 from backup_lifecycle import BackupLifecycle
 from change_evidence import ChangeEvidence
+from content_checks import (CheckMemory, ERROR_RECHECK_SECONDS, RoutineChecks, check_interval, low_priority,
+                            same_folder)
 from backup_changes import finder_only_difference, edit_entries
 from access_checks import access_failure, login_state, probe_source, probe_destination
-from workspace_registry import WorkspaceRegistry, workspace_id, require_source, overlaps
+from workspace_registry import (RESTORES_NAME, WorkspaceRegistry, missing_parent, overlaps, require_source,
+                                workspace_id)
 from backup_layout import BackupLayout, LayoutTransaction
 from destination_policy import require_destination
 from git_discovery import GitDiscovery
 import outside_items
+import rebuildable
 from outside_items import OutsideChoices
+from safe_git import run_git
+from saved_files import atomic_json
+from restore_service import RestoreService
 from setup_service import SetupService
+import source_tree
+from source_tree import (SourceChanged, change_stamp, fingerprint, hash_archive as sha256, pack_archive, pack_source,
+                         packed_signature, quick_stamp, tree_entries, unpack, unpack_all)
 from report_preview import preview_report
 from report_delivery import send_report, connection_status, delivery_status, case_path, read_private
 
@@ -50,6 +62,13 @@ LINKED = "::linked::"  # Upload-status IDs for included-folder archives.
 CHECKOUT = "::checkout::"  # Upload-status IDs for included-checkout archives.
 KEPT = {"linked": "linked:", "checkouts": "checkout:"}
 KEPT_FIELDS = {"kind", "name", "reason", "removed_at", "keep_until"}
+EDITED_RECHECK_SECONDS = 60  # A folder known to need a backup is compared again this soon after edits stop,
+EDITING_RECHECK_SECONDS = 300  # or this often while they continue.
+RECHECK_SHARE, LONGEST_RECHECK_SECONDS = 20, 600  # A folder that takes long to read waits longer: 20 times as long.
+GIT_SECONDS, LINKED_GIT_SECONDS = 300, 60  # Oldest Git counts shown for a folder whose files didn't change.
+STATUS_SECONDS = 300  # Oldest times in the saved copy of the status while nothing changes.
+CLEANUP_SECONDS = 300  # Look for replaced archives this often even when no backup or upload changed.
+UPLOAD_ACTIVE_SECONDS = 600  # Uploads are checked closely while they advance, and calmly after this.
 KEEP_WINDOW = timedelta(days=30)  # Authorized automatic deletion window for removed outside items.
 
 
@@ -74,6 +93,19 @@ def source_unreachable(path):
     return False
 
 
+def user_file(relative):
+    """False for Git's own data and Finder's view files, which are not edits by a person."""
+    name = relative.rpartition("/")[2]
+    return name != ".DS_Store" and not name.startswith("._") and ".git" not in relative.split("/")
+
+
+def set_left_out(entry, left_out):
+    """Record beside the backup, also in index.json, what it doesn't contain and how to rebuild it."""
+    entry.pop("left_out", None)
+    if left_out:
+        entry["left_out"] = left_out
+
+
 def set_outside(entry, outside):
     """Record a repo's included linked folders, checkouts and kept items on its index entry."""
     for field in ("linked", "checkouts", "removed"):
@@ -83,29 +115,22 @@ def set_outside(entry, outside):
             entry.pop(field, None)
 
 
+def first_attempts(path):
+    """Saved first attempts. Anything unreadable is dropped, which costs at most one more archive."""
+    try:
+        saved = load_json(path, {})
+        for outside in saved.values():
+            for group in outside.values():
+                for entry in group.values():
+                    if not all(isinstance(entry[field], str) for field in ("archive", "sha256", "source")):
+                        raise ValueError("Invalid first attempt")
+        return saved
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp-" + secrets.token_hex(6))
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            os.chmod(tmp, 0o600)
-            json.dump(value, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 def load_json(path, default):
@@ -113,6 +138,19 @@ def load_json(path, default):
         return json.loads(Path(path).read_text())
     except FileNotFoundError:
         return default
+
+
+# Times and counters that advance by themselves. They are saved with the next real change.
+ADVANCING = {"scan_id", "scanned_at", "scan_checked_at", "checked_at", "cloud_checked_at", "verifying", "percent"}
+
+
+def lasting_values(value):
+    """The same value without the fields that change even when nothing happened."""
+    if isinstance(value, dict):
+        return {key: lasting_values(item) for key, item in value.items() if key not in ADVANCING}
+    if isinstance(value, list):
+        return [lasting_values(item) for item in value]
+    return value
 
 
 def atomic_json_if_changed(path, value):
@@ -125,72 +163,10 @@ def atomic_json_if_changed(path, value):
     return True
 
 
-def is_socket_or_pipe(mode):
-    """Sockets and named pipes are live connection points, not data; they can't be archived or restored."""
-    return stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode)
-
-
-def tree_entries(root):
-    root = Path(root)
-    require_source(root)
-    found = []
-    for current, dirs, files in os.walk(root, followlinks=False, onerror=lambda e: (_ for _ in ()).throw(e)):
-        for name in dirs + files:
-            path = Path(current) / name
-            s = path.lstat()
-            if is_socket_or_pipe(s.st_mode):
-                # Dev servers, Git's file-watcher and other tools leave these behind. One of them
-                # used to make the whole repo impossible to back up; now they are skipped everywhere
-                # (archive, manifests, fingerprints) so scanning, backing up and verifying agree.
-                continue
-            if not (stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode) or stat.S_ISLNK(s.st_mode)):
-                raise ValueError(f"Unsupported special file: {path.relative_to(root)}")
-            link = os.readlink(path) if stat.S_ISLNK(s.st_mode) else ""
-            found.append((path.relative_to(root).as_posix(), s.st_mode, s.st_size, s.st_mtime_ns, link))
-    return sorted(found)
-
-
-def fingerprint(entries):
-    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
-
-
-def sha256(path):
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for block in iter(lambda: f.read(8 * 1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
-class SourceChanged(RuntimeError):
-    """The source was unstable; retry without blaming or replacing its backup."""
-
-
 def content_manifest(root, entries=None):
     """Hash every regular file; do not reuse digests based on size or timestamps."""
-    root = Path(root)
     entries = tree_entries(root) if entries is None else entries
-    result = {}
-    for relative, mode, size, _, link in entries:
-        item = {"mode": stat.S_IMODE(mode)}
-        if stat.S_ISREG(mode):
-            h = hashlib.sha256()
-            fd = os.open(root / relative, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, "rb") as f:
-                before = os.fstat(f.fileno())
-                if not stat.S_ISREG(before.st_mode):
-                    raise SourceChanged("File type changed during verification")
-                for block in iter(lambda: f.read(8 * 1024 * 1024), b""):
-                    h.update(block)
-                after = os.fstat(f.fileno())
-                if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-                    raise SourceChanged("File changed during content verification")
-            item.update(kind="file", size=before.st_size, sha256=h.hexdigest())
-        elif stat.S_ISDIR(mode):
-            item.update(kind="directory")
-        else:
-            item.update(kind="symlink", target=link)
-        result[relative] = item
+    result = unpack_all(pack_source(root, entries))
     if entries != tree_entries(root):
         raise SourceChanged("Repo changed during content verification; retry later")
     return result
@@ -198,37 +174,7 @@ def content_manifest(root, entries=None):
 
 def archive_manifest(path, root_name):
     """Read all stored file bytes without extracting; validate paths and link records."""
-    result = {}
-    prefix = root_name + "/"
-    with tarfile.open(path, "r|gz") as archive:
-        for member in archive:
-            if member.name == root_name and member.isdir():
-                continue
-            if not member.name.startswith(prefix):
-                raise RuntimeError("Unexpected archive root")
-            relative = member.name[len(prefix):]
-            if not relative or ".." in Path(relative).parts or relative in result:
-                raise RuntimeError("Unsafe or duplicate archive entry")
-            item = {"mode": member.mode}
-            if member.isfile():
-                h = hashlib.sha256()
-                with archive.extractfile(member) as f:
-                    for block in iter(lambda: f.read(8 * 1024 * 1024), b""):
-                        h.update(block)
-                item.update(kind="file", size=member.size, sha256=h.hexdigest())
-            elif member.islnk():
-                target = result.get(member.linkname[len(prefix):]) if member.linkname.startswith(prefix) else None
-                if not target or target["kind"] != "file":
-                    raise RuntimeError("Invalid archive hardlink")
-                item.update(kind="file", size=target["size"], sha256=target["sha256"])
-            elif member.isdir():
-                item.update(kind="directory")
-            elif member.issym():
-                item.update(kind="symlink", target=member.linkname)
-            else:
-                raise RuntimeError("Unsupported archive entry")
-            result[relative] = item
-    return result
+    return unpack_all(pack_archive(path, root_name)[0])
 
 
 def content_signature(manifest):
@@ -261,32 +207,62 @@ def summarize_changes(source, saved):
     return {"counts": counts, "examples": examples}
 
 
-def verify_current(root, current):
-    entries = tree_entries(root)
-    source = content_manifest(root, entries)
-    source_digest = content_signature(source)
+MANIFEST_CACHE_BYTES = 4 * 1024 * 1024  # Smaller archives are quicker to read again than to remember.
+
+
+def saved_manifest(root, current, manifests):
+    """What the saved archive contains, from its own verified bytes."""
+    recorded = current.get("content_signature")
+    cacheable = manifests is not None and recorded and Path(current["archive"]).stat().st_size > MANIFEST_CACHE_BYTES
+    if cacheable:
+        packed = manifests.load(current["sha256"], recorded)
+        if packed is not None:
+            return packed
+    packed = source_tree.read_archive(current["archive"], current["sha256"], Path(root).name)
+    if cacheable:
+        manifests.store(current["sha256"], packed)
+    return packed
+
+
+def list_with(root, leave_out):
+    """List a folder repeatedly in the same way. Most folders leave nothing out."""
+    return (lambda: tree_entries(root, leave_out)) if leave_out else (lambda: tree_entries(root))
+
+
+def verify_current(root, current, manifests=None, leave_out=None):
+    """Compare every source byte with the saved archive, whose own bytes are hashed every time."""
+    listing = list_with(root, leave_out)
+    entries = listing()
+    source = pack_source(root, entries)
+    source_digest = packed_signature(source)
     stamp = archive_stamp(current["archive"])
     if sha256(current["archive"]) != current["sha256"]:
-        raise RuntimeError("Backup archive checksum failed; replacement required")
+        raise RuntimeError(source_tree.CHECKSUM_FAILED)
+    if current.get("unusable"):
+        raise RuntimeError("A practice restore found that this backup can\u2019t be restored")
     saved = None
     stored_digest = current.get("content_signature")
     if not stored_digest:
-        saved = archive_manifest(current["archive"], Path(root).name)
-        stored_digest = content_signature(saved)
+        saved = saved_manifest(root, current, manifests)
+        stored_digest = packed_signature(saved)
     changes = {}
     ignored_finder_only = False
     if source_digest != stored_digest:
         if saved is None:
-            saved = archive_manifest(current["archive"], Path(root).name)
-        changes = summarize_changes(source, saved)
-        ignored_finder_only = finder_only_difference(source, saved)
-    if entries != tree_entries(root):
+            saved = saved_manifest(root, current, manifests)
+        # Describe only what differs; most of a large folder is the same on both sides.
+        names = [name for name in source.keys() | saved.keys() if source.get(name) != saved.get(name)]
+        now = {name: unpack(source[name]) for name in names if name in source}
+        before = {name: unpack(saved[name]) for name in names if name in saved}
+        changes = summarize_changes(now, before)
+        ignored_finder_only = finder_only_difference(now, before)
+    if entries != listing():
         raise SourceChanged("Files changed while verifying; retry later")
     if stamp != archive_stamp(current["archive"]):
         raise RuntimeError("Backup archive changed while verifying; retry later")
     return {"state": "matched" if source_digest == stored_digest else "different",
             "checked_at": utc_now(), "signature": fingerprint(entries),
-            "archive": current["archive"], "archive_stamp": stamp,
+            "change_stamp": change_stamp(entries), "archive": current["archive"], "archive_stamp": stamp,
             "content_signature": source_digest, "archive_content_signature": stored_digest,
             "changes": changes, "ignored_finder_only": ignored_finder_only,
             "backup_required": source_digest != stored_digest and not ignored_finder_only}
@@ -320,20 +296,9 @@ def cloud_status(raw):
 
 
 def git_info(root):
-    # A repo's own .git/config could name a command for Git to run (core.fsmonitor runs
-    # on every status). Turn those off so scanning a repo never runs code from it, and drop
-    # inherited GIT_* variables that could point Git somewhere else.
-    environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    # Scanning is local-only: never fetch missing objects (partial clones) or reach any remote.
-    # (The filter check below and the status call are separate Git runs; see SECURITY.md.)
-    environment.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
-    # log.showSignature could run a repo-configured verifier for a signed commit.
-    safety = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
-              "-c", "protocol.allow=never", "-c", "log.showSignature=false"]
-
+    # The filter check below and the status call are separate Git runs; see SECURITY.md.
     def run_with_code(*args):
-        result = subprocess.run(["/usr/bin/git", *safety, "-C", str(root), *args], capture_output=True,
-                                timeout=12, env=environment)
+        result = run_git(root, *args)
         return result.returncode, result.stdout.decode("utf-8", "replace").rstrip("\n")
 
     def run(*args):
@@ -400,36 +365,61 @@ def clear_stale_staging(staging):
     return removed
 
 
-def snapshot(root, destination, staging, expected=None, after_archive=None, observe=None, source_check=None):
+def exact_time(modified):
+    """Store the time to the nanosecond; tarfile alone rounds it. Every tar program reads this form."""
+    sign = "-" if modified < 0 else ""
+    def keep(member):
+        member.pax_headers = {**member.pax_headers, "mtime": sign + "%d.%09d" % divmod(abs(modified), 10 ** 9)}
+        return member
+    return keep
+
+
+def snapshot(root, destination, staging, expected=None, after_archive=None, observe=None, source_check=None,
+             leave_out=None):
     """Verify source bytes, stored archive contents, and destination checksum before publication."""
     root, destination, staging = map(Path, (root, destination, staging))
     observe = observe or (lambda stage: None)
     source_check = source_check or (lambda: None)
     source_check()
     observe("source_hashing")
-    before = tree_entries(root)
+    listing = list_with(root, leave_out)
+    before = listing()
     if expected is not None and fingerprint(before) != expected:
-        raise RuntimeError("Repo changed before the backup started; retry later")
-    contents = content_manifest(root, before)
+        raise SourceChanged("Repo changed before the backup started; retry later")
+    contents = pack_source(root, before)
+    if before != listing():
+        raise SourceChanged("Repo changed during content verification; retry later")
     staging.mkdir(parents=True, exist_ok=True)
     temporary = staging / (secrets.token_hex(12) + ".tar.gz")
     published = None
     try:
         observe("archive_creation")
         with tarfile.open(temporary, "w:gz", compresslevel=1, dereference=False) as archive:
-            archive.add(root, arcname=root.name, recursive=False)
-            for relative, *_ in before:
-                archive.add(root / relative, arcname=root.name + "/" + relative, recursive=False)
+            archive.add(root, arcname=root.name, recursive=False, filter=exact_time(root.stat().st_mtime_ns))
+            for relative, _mode, _size, modified, _link in before:
+                try:
+                    archive.add(root / relative, arcname=root.name + "/" + relative, recursive=False,
+                                filter=exact_time(modified))
+                except (FileNotFoundError, NotADirectoryError) as error:
+                    require_source(root)  # A folder that is really gone is reported as unavailable.
+                    raise SourceChanged("A file was removed during the backup; retry later") from error
+                archive.members.clear()  # tarfile otherwise keeps a record of every file it has written.
         if after_archive:
             after_archive()
         source_check()
-        if before != tree_entries(root):
-            raise RuntimeError("Repo changed during the backup; no snapshot was published")
+        if before != listing():
+            raise SourceChanged("Repo changed during the backup; no snapshot was published")
         observe("archive_verification")
-        if archive_manifest(temporary, root.name) != contents or content_manifest(root) != contents:
-            raise RuntimeError("Repo content changed during the backup; no snapshot was published")
+        # The checksum comes from the same read that proved the contents.
+        saved, digest = pack_archive(temporary, root.name)
+        if pack_source(root, before) != contents:
+            raise SourceChanged("Repo content changed during the backup; no snapshot was published")
+        if saved != contents:
+            raise RuntimeError("The new archive doesn't match the files; no snapshot was published")
+        del saved
+        if before != listing():
+            raise SourceChanged("Repo changed during content verification; retry later")
         source_check()
-        digest = sha256(temporary)
         destination.mkdir(parents=True, exist_ok=True)
         filename = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S.%fZ") + ".tar.gz"
         published = destination / filename
@@ -440,7 +430,8 @@ def snapshot(root, destination, staging, expected=None, after_archive=None, obse
             raise RuntimeError("Snapshot checksum verification failed")
         source_check()
         return {"completed_at": utc_now(), "archive": str(published), "sha256": digest,
-                "signature": fingerprint(before), "content_signature": content_signature(contents),
+                "signature": fingerprint(before), "change_stamp": change_stamp(before),
+                "content_signature": packed_signature(contents),
                 "archive_bytes": published.stat().st_size,
                 "source_files": sum(stat.S_ISREG(e[1]) for e in before),
                 "source_bytes": sum(e[2] for e in before if stat.S_ISREG(e[1]))}
@@ -452,11 +443,25 @@ def snapshot(root, destination, staging, expected=None, after_archive=None, obse
         temporary.unlink(missing_ok=True)
 
 
+class HelperStopping(Exception):
+    """Quit was requested before this folder's archive was started."""
+
+
 class Hub:
-    def __init__(self, config):
+    def __init__(self, config, owns_staging=True):
         config = dict(config)
+        self.trees, self.git_answers, self.previous_signatures, self.changing_until = {}, {}, {}, {}
+        self.compare_seconds = {}  # How long the last full comparison of each folder took.
+        self.deferred_since = {}  # When a folder's files first kept a backup from finishing.
+        self.rescan_due = False  # Rescan was requested while another check was running.
+        self.stopping = threading.Event()  # Set on quit: finish the current archive, start no other.
         self.state_dir = Path(config['state_dir']).resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.saved_status = (None, 0.0)
+        self.cleaned = (None, 0.0)  # What the last complete look for replaced archives covered, and when.
+        self.upload_changed_at = time.monotonic()
+        self.upload_check_due = threading.Event()  # Set when a new archive needs its upload confirmed.
+        self.manifests = source_tree.ManifestCache(self.state_dir / "manifests")
         recovered_setup = LayoutTransaction(self.state_dir, atomic_json).recover()
         self.setup_record = load_json(self.state_dir / 'data/setup.json', {})
         if self.setup_record.get('destination'):
@@ -480,7 +485,7 @@ class Hub:
         if recovered_setup:
             self.diagnostics.emit('setup_recovery', result='complete')
         self.diagnostics.emit("helper_started", build_id=sha256(Path(__file__))[:16])
-        removed = clear_stale_staging(self.state_dir / "staging")
+        removed = clear_stale_staging(self.state_dir / "staging") if owns_staging else 0
         if removed:
             self.diagnostics.emit("stale_staging_removed", files=removed, result="removed")
         self.evidence = ChangeEvidence(self.diagnostics)
@@ -493,7 +498,9 @@ class Hub:
         self.readiness = None
         self.readiness_running = False
         self.readiness_result = 'unchecked'
-        self.verifications = {}
+        self.check_memory = CheckMemory(self.state_dir / "content-checks.json", atomic_json)
+        self.verifications = self.check_memory.load()  # Used only while folder and archive are unchanged.
+        self.routine_checks = RoutineChecks()
         self.cloud_states = {}
         self.index = load_json(self.state_dir / "backups.json", {})
         self.data_dir = self.state_dir / "data"
@@ -517,8 +524,13 @@ class Hub:
                               load_json(self.repo_settings_path, {}).items()}
         if not self.repo_settings_path.exists():
             atomic_json(self.repo_settings_path, self.repo_settings)
+        self.skip_choices = rebuildable.SkipChoices(self.data_dir / "skip-choices.json", atomic_json)
+        self.skip_answers = {}  # Which directories each folder's last listing left out, and why.
+        self.skip_review = rebuildable.Review(self.suggested_skips)
         self.outside_choices = OutsideChoices(self.data_dir / "outside-choices.json", atomic_json)
         self.outside_detected = {}
+        # Included folders that were archived while their repo has never been backed up completely.
+        self.first_attempts = first_attempts(self.state_dir / "first-attempts.json")
         saved_clock = load_json(self.state_dir / "schedule-clock.json", {})
         previous_times = [datetime.fromisoformat(item["completed_at"]).timestamp() for item in self.index.values()]
         self.last_periodic_at = saved_clock.get("last_periodic_at", max(previous_times, default=0))
@@ -531,8 +543,17 @@ class Hub:
         self.previous_backup_run = previous_backup.get("run_id")
         if previous_backup.get("running"):
             self.lifecycle.emit("backup_interrupted", run_id=self.previous_backup_run, reason="helper_restarted", result="unobserved_completion")
-        self.status = {"scanned_at": None, "repos": [], "backup": {"running": False},
+        # A failure stays visible across a restart, until that folder is backed up again.
+        # One being retried when the helper stopped is still unsolved, and so is a failure of the whole run.
+        failures = [item for item in (previous_backup.get("errors") or []) + (previous_backup.get("retrying") or [])
+                    if isinstance(item, dict) and (item.get("repo_id") or "repo" not in item)]
+        self.status = {"scanned_at": None, "repos": [], "removed": [],
+                       "backup": {"running": False, **({"errors": failures} if failures else {})},
                        "repos_root": str(self.root) if self.root else None, "backup_root": str(self.backups)}
+        self.restores = RestoreService(
+            self.state_dir, atomic_json, self.restorable_backups, config.get("restore_root") or Path.home() / RESTORES_NAME,
+            self.stopping, self.diagnostics.emit, owns_work=owns_staging,
+            returned=self.registry.folder_restored, tested=self.practice_result)
         self.scan(deep=False)
 
     def repositories(self):
@@ -696,9 +717,14 @@ class Hub:
             if _lock_held:
                 self.scan_lock.release()
             return
-        if not _lock_held and not self.scan_lock.acquire(blocking=False):
-            return
         selected_keys = set(repo_ids) if repo_ids is not None else ({repo_id} if repo_id is not None else None)
+        if not _lock_held and not self.scan_lock.acquire(blocking=False):
+            if force and selected_keys is None:
+                self.rescan_due = True  # The check that is running now does it when it ends.
+            return
+        if selected_keys is None:
+            force, self.rescan_due = force or self.rescan_due, False
+            deep = deep or force
         scan_id, scan_started = secrets.token_hex(8), time.monotonic()
         scan_complete = False
         if selected_keys is None:
@@ -720,60 +746,30 @@ class Hub:
                 try:
                     require_source(root, canonical_only=True)
                     if key != "repohub-data":self.registry.require_workspace(key, root)
-                    entries = tree_entries(root)
-                    actual = [e for e in entries if stat.S_ISREG(e[1])
-                              and ".git" not in Path(e[0]).parts
-                              and Path(e[0]).name != ".DS_Store"
-                              and not Path(e[0]).name.startswith("._")]
-                    latest = max(actual, key=lambda e: e[3], default=None)
-                    row.update(git_info(root))
-                    row.update({"last_file_change": datetime.fromtimestamp(latest[3] / 1e9, timezone.utc).isoformat() if latest else None,
-                                "last_changed_file": latest[0] if latest else None,
-                                "files": sum(stat.S_ISREG(e[1]) for e in entries),
-                                "bytes": sum(e[2] for e in entries if stat.S_ISREG(e[1])),
-                                "signature": fingerprint(entries), "edit_signature": fingerprint(edit_entries(entries))})
-                    row["outside"] = self.detect_outside(key, root, entries)
+                    entries, left_out = self.folder_listing(key, root)
+                    facts, links = self.tree_facts(key, entries)
+                    if left_out is not None:
+                        row["left_out"] = rebuildable.summary(left_out)
+                    row.update(self.git_facts(root, facts["signature"]))
+                    row.update(facts)
+                    row["outside"] = self.detect_outside(key, root, links)
                 except Exception as e:
                     self.outside_detected.pop(key, None)
                     row["error"] = str(e)
                     if isinstance(e, OSError):
                         row["access"] = access_failure(e, "source_read")
                         row["error"] = row["access"]["detail"]
+                        row["missing_parent"] = missing_parent(root)
                 with self.lock:
                     row["last_backup"] = self.index.get(key)
-                    cached = self.verifications.get(key, {})
                     row["needs_backup"] = (not row.get("last_backup")
                                            or row.get("signature") != row["last_backup"].get("signature")
                                            or not Path(row["last_backup"]["archive"]).is_file())
                 current = row["last_backup"]
-                valid = False
+                row["verification"] = {"state": "checking"}
                 if current and not row.get("error"):
-                    try:
-                        age = time.time() - datetime.fromisoformat(cached.get("checked_at", "1970-01-01T00:00:00+00:00")).timestamp()
-                        valid = (cached.get("archive") == current["archive"]
-                                 and cached.get("signature") == row.get("signature")
-                                 and cached.get("archive_stamp") == archive_stamp(current["archive"])
-                                 and age < self.config.get("verification_seconds", 900))
-                        if deep and (force or not valid):
-                            verification_performed = True
-                            with self.lock:
-                                self.status["verifying"] = root.name
-                                self.persist_status()
-                            cached = verify_current(root, current)
-                            with self.lock:
-                                self.verifications[key] = cached
-                            valid = cached.get("signature") == row.get("signature")
-                    except SourceChanged:
-                        cached = {"state": "changing", "checked_at": utc_now(),
-                                  "reason": "source_changed_during_verification"}
-                        valid = True
-                    except Exception as e:
-                        cached = {"state": "error", "checked_at": utc_now(), "error": str(e)}
-                        if isinstance(e, OSError):
-                            cached["access"] = access_failure(e, "verification_read")
-                            cached["error"] = cached["access"]["detail"]
-                        valid = True
-                row["verification"] = cached if valid else {"state": "checking"}
+                    row["verification"], verification_performed = self.compare_contents(
+                        key, root, row, current, deep, force)
                 if row["verification"]["state"] == "matched":
                     # Timestamps/sizes of directories are hints, not content differences.
                     # This cached receipt is bound to the current tree and archive above.
@@ -786,12 +782,16 @@ class Hub:
                     row['needs_backup'] = True
                     row['verification'] = {'state': 'missing'}
                 if not row.get("error"):
-                    included = self.included_state(key, root, current)
+                    included = self.included_state(key, root, current, deep, force)
                     if any(included.values()):
                         row["included_folders"] = included
                         if included["pending"]:
                             row["needs_backup"] = True
                             row["linked_pending"] = True
+                with self.lock:
+                    if not row["needs_backup"] and row["verification"]["state"] in ("matched", "different"):
+                        self.deferred_since.pop(key, None)  # The files settled and are backed up after all.
+                    row["backup_deferred_since"] = self.deferred_since.get(key)
                 row["cloud"] = self.cloud_for(key, current)
                 self.evidence.repo_checked(row, scan_id, (time.monotonic() - repo_started) * 1000, not verification_performed)
                 rows.append(row)
@@ -807,14 +807,19 @@ class Hub:
                             break
                     else:
                         current_rows.append(row)
+            removed = self.removed_folders()  # Looks at the disk, so not while others wait for the status.
             with self.lock:
                 self.scheduler.observe(rows, time.monotonic())
-                self.status.update({"scan_id": scan_id, "repos": rows,
+                self.status.update({"scan_id": scan_id, "repos": rows, "removed": removed,
+                                    "source_home_state": self.registry.home_state,
                                     "source_mode": self.registry.value["source"]["mode"],
                                     "repos_root": self.registry.value["source"].get("home"),
                                     "workspace_sources": [{"id": row["id"], "path": row["path"]} for row in rows]})
                 if selected_keys is None:
                     self.status["scanned_at"] = utc_now()
+                self.retire_unmonitored_failures(rows)
+                if selected_keys is None:
+                    self.forget_unmonitored(rows)
                 self.status["verifying"] = None
                 self.persist_status()
                 scan_complete = True
@@ -826,9 +831,327 @@ class Hub:
                 if selected_keys is None:
                     self.full_scan_progress_at = None
             self.scan_lock.release()
+        if self.rescan_due and not self.stopping.is_set():
+            self.scan(force=True)
+
+    def compare_contents(self, key, root, row, current, deep, force):
+        """What is known about the saved backup's contents, and whether they were read again for it.
+
+        An unchanged folder keeps its last answer until its next daily check. A changed folder
+        never keeps an answer that it matches.
+        """
+        answer = self.verifications.get(key, {})
+        started = time.monotonic()
+        try:
+            if self.still_applies(key, answer, row, current, deep):
+                if not force and not (deep and self.recheck_due(key, answer)):
+                    return answer, False
+                routine = not force and answer["state"] != "error"
+            else:
+                routine = False
+                earlier = None if force else self.earlier_answer(key, row, current, answer)
+                if earlier or not deep:
+                    return earlier or {"state": "checking"}, False
+            with self.lock:
+                self.status["verifying"] = root.name
+                self.persist_status()
+            self.changing_until.pop(key, None)
+            started = time.monotonic()
+            if routine:
+                with low_priority():
+                    answer = self.verify_folder(key, root, current)
+                self.routine_checks.finished(time.monotonic() - started, check_interval(self.config))
+            else:
+                answer = self.verify_folder(key, root, current)
+            self.compare_seconds[key] = time.monotonic() - started
+            self.remember(key, answer)
+            return answer if same_folder(answer, row) else {"state": "checking"}, True
+        except SourceChanged:
+            self.compare_seconds[key] = time.monotonic() - started
+            answer = {"state": "changing", "checked_at": utc_now(), "reason": "source_changed_during_verification"}
+            self.changing_until[key] = (time.monotonic() + self.recheck_wait(key, EDITED_RECHECK_SECONDS), answer)
+        except Exception as e:
+            answer = {"state": "error", "checked_at": utc_now(), "error": str(e),
+                      "signature": row.get("signature"), "change_stamp": row.get("change_stamp")}
+            if isinstance(e, OSError):
+                answer["access"] = access_failure(e, "verification_read")
+                answer["error"] = answer["access"]["detail"]
+            try:
+                answer.update(archive=current["archive"], archive_stamp=archive_stamp(current["archive"]))
+            except OSError:
+                pass  # Without them the next scan tries again.
+            with self.lock:
+                self.verifications[key] = answer
+        return answer, True
+
+    def still_applies(self, key, answer, listing, current, deep=True):
+        """True while neither the folder nor the saved archive changed since this answer."""
+        if answer.get("archive") != current["archive"] or not same_folder(answer, listing):
+            return False
+        stamp = archive_stamp(current["archive"])
+        if answer.get("archive_stamp") == stamp:
+            return True
+        # iCloud updates only the archive's change time when it finishes an upload. Reading the
+        # archive again settles whether it is intact; the unchanged folder doesn't need it.
+        if (not deep or answer.get("state") == "error" or answer.get("archive_stamp", [])[:3] != stamp[:3]
+                or sha256(current["archive"]) != current["sha256"] or archive_stamp(current["archive"]) != stamp):
+            return False
+        self.remember(key, {**answer, "archive_stamp": stamp})
+        return True
+
+    def recheck_due(self, key, answer):
+        seconds = age(answer.get("checked_at"), time.time())
+        if answer["state"] == "error":
+            return seconds >= ERROR_RECHECK_SECONDS
+        return self.routine_checks.due(key, seconds, check_interval(self.config), self.power)
+
+    def remember(self, key, answer):
+        with self.lock:
+            self.verifications[key] = answer
+            self.check_memory.save(self.verifications)
+
+    def recent_match(self, key, saved, entries):
+        """The answer of a full check within the last interval that still proves this backup is current."""
+        with self.lock:
+            answer = self.verifications.get(key, {})
+        if not (answer.get("state") == "matched" or answer.get("ignored_finder_only") is True):
+            return None
+        if age(answer.get("checked_at"), time.time()) >= check_interval(self.config):
+            return None
+        listing = {"signature": fingerprint(entries), "change_stamp": change_stamp(entries)}
+        return self.verifications[key] if self.still_applies(key, answer, listing, saved) else None
+
+    def created_match(self, key, created):
+        """Remember a new archive as compared: making it read every file and every stored byte."""
+        stamp = created.pop("change_stamp")  # Only for this Mac's memory, not part of the backup record.
+        self.remember(key, {"state": "matched", "checked_at": utc_now(), "signature": created["signature"],
+                            "change_stamp": stamp, "archive": created["archive"],
+                            "archive_stamp": archive_stamp(created["archive"]),
+                            "content_signature": created["content_signature"],
+                            "archive_content_signature": created["content_signature"]})
+
+    def restorable_backups(self):
+        """Every saved backup, also of folders that are gone or no longer monitored."""
+        with self.lock:
+            index = json.loads(json.dumps({key: value for key, value in self.index.items() if key != "repohub-data"}))
+            paths = {row["id"]: row["path"] for row in self.registry.value["workspaces"]}
+            monitored = {row["id"] for row in self.registry.value["workspaces"] if row["active"]}
+        found = []
+        for key, current in index.items():
+            parts = [("", current, "folder", paths.get(key), current.get("name") or Path(paths.get(key, key)).name)]
+            for group, kind in (("linked", "linked_folder"), ("checkouts", "checkout")):
+                parts += [(f"{group}/{name}", entry, kind, None, name) for name, entry in (current.get(group) or {}).items()]
+            parts += [(f"removed/{item}", entry, "kept_item", None, entry["name"])
+                      for item, entry in (current.get("removed") or {}).items()]
+            found += [{"repo_id": key, "part": part, "name": name, "kind": kind, "entry": entry, "original": original,
+                       "backup": entry["sha256"], "completed_at": entry.get("completed_at"),
+                       "archive_bytes": entry.get("archive_bytes"), "source_bytes": entry.get("source_bytes"),
+                       "left_out": entry.get("left_out") or [], "monitored": key in monitored}
+                      for part, entry, kind, original, name in parts if entry.get("sha256") and entry.get("archive")]
+        return found
+
+    def practice_result(self, key, part, backup, reason):
+        """Let the next check and backup know what a practice restore found. reason is None when it passed.
+
+        A damaged backup is compared again at once. One whose checksum is right but that still can't be
+        restored is marked, because comparing alone would keep calling it good. The archive stays: the
+        next backup replaces it under the usual verified-and-uploaded rule.
+        """
+        group, _, name = part.partition("/")
+        with self.lock:
+            entry = self.index.get(key) or {}
+            if part:
+                entry = (entry.get(group) or {}).get(name) or {}
+            if entry.get("sha256") != backup:
+                return
+            if reason:
+                self.verifications.pop(key + {"linked": LINKED, "checkouts": CHECKOUT}.get(group, "") + name, None)
+            unusable = reason if reason and reason != "checksum_failed" else None
+            if unusable == entry.get("unusable"):
+                return
+            entry.pop("unusable", None)
+            if unusable:
+                entry["unusable"] = unusable
+            self.remember_unusable(backup, bool(unusable))
+            atomic_json(self.state_dir / "backups.json", self.index)
+
+    def remember_unusable(self, backup, unusable):
+        """Keep the checksums of archives that can't be restored, also after a new backup replaced them.
+
+        A Google Drive copy made from such an archive must never be the reason to delete an earlier copy.
+        """
+        path = self.state_dir / "unusable-archives.json"
+        try:
+            known = json.loads(path.read_text())
+            if not isinstance(known, list):
+                return
+        except FileNotFoundError:
+            known = []
+        except (OSError, ValueError):
+            return  # Unreadable: while it is, nothing is deleted from Google Drive.
+        others = [item for item in known if item != backup]
+        atomic_json(path, others + ([backup] if unusable else []))
+
+    def removed_folders(self):
+        """Folders deleted from the monitored parent whose last backup is still saved."""
+        return [{"id": item["id"], "name": item["name"]} for item in self.registry.removed()
+                if self.index.get(item["id"])]
+
+    def retire_unmonitored_failures(self, rows):
+        """Drop recorded failures of folders that are no longer monitored. Call with self.lock held.
+
+        Nothing else clears a failure except a later attempt: a scan that happens to look
+        fine must not hide a backup that failed.
+        """
+        failures = self.status["backup"].get("errors")
+        if failures:
+            current = {row["id"] for row in rows} | {None, "repohub-data"}
+            self.status["backup"]["errors"] = [item for item in failures if item.get("repo_id") in current]
+
+    def folder_listing(self, key, root, fresh=False):
+        """A folder's entries and the rebuildable directories left out of them (None when it skips nothing).
+
+        A backup asks Git again; a scan may use an answer while nothing it depends on changed.
+        """
+        if key == "repohub-data" or not self.skip_choices.skips(key):
+            self.skip_answers.pop(key, None)
+            return tree_entries(root), None
+        chooser = rebuildable.Chooser(root, None if fresh else self.skip_answers.get(key))
+        entries = tree_entries(root, chooser)
+        self.skip_answers[key] = chooser.answers
+        return entries, chooser.left_out()
+
+    def verify_folder(self, key, root, current, left_out=None):
+        """Compare a folder with its backup, leaving out exactly what its listing left out."""
+        if left_out is None:
+            left_out = [answer[2] for answer in self.skip_answers.get(key, {}).values() if answer[2]]
+        if left_out:
+            return verify_current(root, current, self.manifests, rebuildable.frozen(left_out))
+        return verify_current(root, current, self.manifests)
+
+    @staticmethod
+    def suggested_skips(root):
+        chooser = rebuildable.Chooser(root)
+        tree_entries(root, chooser)
+        return chooser.left_out()
+
+    def skipping_status(self, key=None):
+        """What could be left out of one folder's backups, or of every folder's, and what is chosen."""
+        folders = self.repositories()
+        if key is not None:
+            if key not in folders:
+                raise ValueError("Unknown repo")
+            folders = {key: folders[key]}
+        chosen, measured = self.skip_choices.load(), self.skip_review.request(folders)
+        rows = [{"repo_id": item, "name": root.name, "skip": item in chosen, "items": measured[item],
+                 **({"total": rebuildable.summary(measured[item])} if measured[item] is not None else {})}
+                for item, root in folders.items()]
+        return {"folders": rows, "measuring": any(row["items"] is None for row in rows),
+                "revision": self.skip_choices.revision()}
+
+    def save_skipping(self, payload):
+        if set(payload) != {"choices", "revision"}:
+            raise ValueError("Invalid skip choices")
+        with self.lock:
+            self.skip_choices.save(payload["choices"], payload["revision"], self.repositories())
+            result = {"revision": self.skip_choices.revision(), "skipping": sorted(self.skip_choices.load())}
+        for key, skip in payload["choices"].items():
+            self.diagnostics.emit("skip_choice", result="saved", reason="turned_on" if skip else "turned_off",
+                                  repo_ref=diagnostic_ref(key))
+        return result
+
+    def tree_facts(self, key, entries):
+        """What the status needs from a file listing, recalculated only when the listing changed.
+
+        Also returns the listing's symbolic links, the only entries the outside review looks at.
+        """
+        stamp = quick_stamp(entries)
+        remembered = self.trees.get(key)
+        if not remembered or remembered[0] != stamp:
+            files = [entry for entry in entries if stat.S_ISREG(entry[1])]
+            latest = max((entry for entry in files if user_file(entry[0])), key=lambda entry: entry[3], default=None)
+            facts = {"last_file_change": datetime.fromtimestamp(latest[3] / 1e9, timezone.utc).isoformat() if latest else None,
+                     "last_changed_file": latest[0] if latest else None,
+                     "files": len(files), "bytes": sum(entry[2] for entry in files),
+                     "signature": fingerprint(entries), "change_stamp": change_stamp(entries),
+                     "edit_signature": fingerprint(edit_entries(entries))}
+            remembered = (stamp, facts, [entry for entry in entries if stat.S_ISLNK(entry[1])])
+            self.trees[key] = remembered
+        return remembered[1], remembered[2]
+
+    def earlier_answer(self, key, row, current, cached):
+        """The earlier "needs a backup" or "still changing" answer to keep while a folder is edited.
+
+        Reading every byte again after each keystroke can only repeat that answer, and the
+        backup itself always compares again. A "matched" answer is never kept: the first
+        change after it is compared at once. Neither is one that says the project files match,
+        because the edit may have been to one of them.
+        """
+        retry_at, changing = self.changing_until.get(key, (0, None))
+        if time.monotonic() < retry_at:
+            return changing
+        if not (cached.get("state") == "different" and cached.get("backup_required")
+                and cached["changes"]["counts"]["repo_files"] > 0
+                and cached.get("archive") == current["archive"]
+                and cached.get("archive_stamp") == archive_stamp(current["archive"])):
+            return None
+        settled = self.previous_signatures.get(key) == row.get("signature")
+        seconds = age(cached.get("checked_at"), time.time())
+        wait = (self.config.get("edited_recheck_seconds", EDITED_RECHECK_SECONDS) if settled else
+                self.config.get("editing_recheck_seconds", EDITING_RECHECK_SECONDS))
+        return cached if seconds < self.recheck_wait(key, wait) else None
+
+    def recheck_wait(self, key, seconds):
+        """How long an edited folder keeps its answer: longer for one that takes long to read.
+
+        Without this, a large folder that some program keeps writing to is read almost without a pause.
+        """
+        return max(seconds, min(LONGEST_RECHECK_SECONDS, RECHECK_SHARE * self.compare_seconds.get(key, 0)))
+
+    def git_facts(self, root, signature):
+        """Branch and change counts, asked again only when a file changed or the answer is old.
+
+        They are information only: a slow or missing Git is not a folder problem.
+        """
+        # A linked checkout keeps its index and branch outside the folder, so its files can't
+        # show every change; ask again sooner.
+        lifetime = self.config.get("git_seconds", GIT_SECONDS) if (Path(root) / ".git").is_dir() else LINKED_GIT_SECONDS
+        remembered = self.git_answers.get(root)
+        if remembered and remembered[0] == signature and time.monotonic() - remembered[1] < lifetime:
+            return remembered[2]
+        try:
+            facts = git_info(root)
+        except (OSError, subprocess.SubprocessError):
+            facts = {"is_git": (Path(root) / ".git").exists(), "branch": None, "changed_files": None,
+                     "staged_files": None, "unstaged_files": None, "untracked_files": None, "last_commit": None}
+        self.git_answers[root] = (signature, time.monotonic(), facts)
+        return facts
+
+    def forget_unmonitored(self, rows):
+        """Drop remembered listings of folders that are gone, and manifests of replaced archives."""
+        kept, roots = {row["id"] for row in rows}, {Path(row["path"]) for row in rows}
+        self.trees = {key: value for key, value in self.trees.items() if key in kept}
+        self.skip_answers = {key: value for key, value in self.skip_answers.items() if key in kept}
+        self.git_answers = {root: value for root, value in self.git_answers.items() if root in roots}
+        self.previous_signatures = {row["id"]: row.get("signature") for row in rows}
+        with self.lock:
+            hashes = {entry.get("sha256") for current in self.index.values() if isinstance(current, dict)
+                      for entry in [current, *(item for group in ("linked", "checkouts", "removed")
+                                               for item in (current.get(group) or {}).values())]}
+            known = {key: {key} | {upload_id for _, _, _, upload_id, _ in self.outside_parts(key, current)}
+                     for key, current in self.index.items()}
+            names = set().union(*known.values())
+            self.verifications = {key: value for key, value in self.verifications.items() if key in names}
+        self.manifests.keep_only(value for value in hashes if value)
 
     def persist_status(self):
-        atomic_json(self.state_dir / "status.json", self.status)
+        """Save what the next start needs. The panel always reads the live status, not this file."""
+        lasting = hashlib.sha256(json.dumps(lasting_values(self.status), sort_keys=True).encode()).digest()
+        now = time.monotonic()
+        saved, saved_at = self.saved_status
+        if lasting != saved or now - saved_at >= self.config.get("status_seconds", STATUS_SECONDS):
+            atomic_json(self.state_dir / "status.json", self.status, indent=None)
+            self.saved_status = (lasting, now)
 
     def public_status(self):
         with self.lock:
@@ -849,6 +1172,12 @@ class Hub:
                     busy=self.backup_lock.locked(), overrides=self.repo_settings)
                 row["backup_location"] = backup_location(
                     row, wall_now, max(45, self.config.get("cloud_seconds", 5) * 6))
+            for item in result["removed"]:
+                saved = self.index.get(item["id"]) or {}
+                item["archive_bytes"] = saved.get("archive_bytes")
+                item["backup_location"] = backup_location(
+                    {"last_backup": saved, "cloud": self.cloud_for(item["id"], saved)}, wall_now,
+                    max(45, self.config.get("cloud_seconds", 5) * 6))
             if hasattr(self, "application_release"):
                 result["application_release"] = dict(self.application_release)
                 update = update_evidence(load_json(self.state_dir / "update-status.json", {}), self.application_release)
@@ -858,6 +1187,7 @@ class Hub:
                                           build_id=diagnostic_ref(self.application_release["source_revision"]))
                     self.last_update_evidence = update
             result["power_source"] = self.power
+            result["restore"] = self.restores.status()
             result["full_scan_progress_at"] = self.full_scan_progress_at
             result["observed_at"] = utc_now()
             result["diagnostics"] = self.diagnostics.status()
@@ -1009,8 +1339,12 @@ class Hub:
                  "removed_at": entry["removed_at"], "keep_until": entry.get("keep_until"),
                  "ref": diagnostic_ref(entry["archive"])} for item, entry in sorted(kept.items())]
 
-    def included_state(self, key, root, current):
-        """Compare included linked folders and checkouts with their saved archives using metadata only."""
+    def included_state(self, key, root, current, deep=False, force=False):
+        """Compare included linked folders and checkouts with their saved archives, like the repo itself.
+
+        A different listing always needs a backup. The same listing gets the same content checks as a
+        repo: daily, at once when macOS's change times differ, and whenever a person asks.
+        """
         current = current or {}
         state = {"included": 0, "checkouts": 0, "pending": 0, "kept": len(current.get("removed") or {})}
         detected = self.outside_detected.get(key)
@@ -1027,9 +1361,18 @@ class Hub:
                 real = source.resolve(strict=True)
                 ok = bool(entry and entry.get("source") == str(real)
                           and Path(entry["archive"]).parent == self.outside_directory(key, group, name)
-                          and Path(entry["archive"]).is_file()
-                          and fingerprint(tree_entries(real)) == entry.get("signature"))
-            except (OSError, ValueError, RuntimeError):
+                          and Path(entry["archive"]).is_file())
+                if ok:
+                    entries = tree_entries(real)
+                    listing = {"signature": fingerprint(entries), "change_stamp": change_stamp(entries)}
+                    ok = listing["signature"] == entry.get("signature")
+                    if ok:
+                        check_id = key + (LINKED if group == "linked" else CHECKOUT) + name
+                        known = check_id in self.verifications
+                        answer, _ = self.compare_contents(check_id, real, listing, entry, deep, force)
+                        ok = (answer["state"] == "matched" or answer.get("ignored_finder_only") is True
+                              or answer["state"] == "checking" and not known)
+            except (OSError, ValueError, RuntimeError, tarfile.TarError):
                 ok = False
             state["pending"] += not ok
         # Saved items that are gone or no longer included move to the keep window at the next backup.
@@ -1038,7 +1381,7 @@ class Hub:
                                 for name in (current.get(group) or {}))
         return state
 
-    def archive_outside(self, key, root, entries, previous, run_id, observe, failures, deferred):
+    def archive_outside(self, key, root, entries, previous, run_id, observe, failures, deferred, full=True):
         """Archive included linked folders and checkouts beside the repo backup, each verified on its own.
 
         Returns the repo's linked, checkouts and removed maps. An item that cannot be
@@ -1046,6 +1389,8 @@ class Hub:
         repo. An item that is gone or no longer included moves to the keep window and
         rejoins the set if it returns.
         """
+        def fail(detail):
+            failures.append({"repo": root.name, "repo_id": key, "error": detail})
         previous = previous or {}
         saved = {group: dict(previous.get(group) or {}) for group in ("linked", "checkouts")}
         removed = dict(previous.get("removed") or {})
@@ -1053,8 +1398,7 @@ class Hub:
             detected = outside_items.detect(root, entries)
             plan = self.outside_plan(key, root, detected)
         except (OSError, ValueError, UnicodeError) as error:
-            failures.append({"repo": root.name, "repo_id": key,
-                             "error": "Items outside this folder could not be checked: " + str(error)})
+            fail("Items outside this folder could not be checked: " + str(error))
             return {**saved, "removed": removed}
         result = {"linked": {}, "checkouts": {}}
         if plan:
@@ -1065,15 +1409,19 @@ class Hub:
             label = ("Included folder " if group == "linked" else "Linked checkout ") + name
             kept_key = KEPT[group] + name
             earlier = saved[group].get(name) or removed.get(kept_key)
+            check_id = key + (LINKED if group == "linked" else CHECKOUT) + name
             real, refusal = outside_items.inclusion_target(source, seen=seen, **guard)
             if refusal:
                 self.lifecycle.emit("included_folder_refused", key=key, run_id=run_id, reason=refusal, result="not_started")
-                failures.append({"repo": root.name, "repo_id": key,
-                                 "error": outside_items.refusal_text(name if group == "linked" else label, refusal)})
+                fail(outside_items.refusal_text(name if group == "linked" else label, refusal))
                 if name in saved[group]:
                     result[group][name] = saved[group][name]
                 continue
             seen.append(real)
+            if self.stopping.is_set():
+                if name in saved[group]:
+                    result[group][name] = saved[group][name]
+                continue  # Quitting: keep what is saved and start no other archive.
             started = time.monotonic()
             try:
                 destination = self.outside_directory(key, group, name)
@@ -1082,7 +1430,10 @@ class Hub:
                         and Path(earlier["archive"]).parent == destination
                         and Path(earlier["archive"]).is_file()):
                     try:
-                        verified = verify_current(real, earlier)
+                        verified = None if full else self.recent_match(check_id, earlier, tree_entries(real))
+                        if not verified:
+                            verified = verify_current(real, earlier, self.manifests)
+                            self.remember(check_id, verified)
                     except SourceChanged:
                         raise
                     except (RuntimeError, tarfile.TarError):
@@ -1106,6 +1457,7 @@ class Hub:
                     elif source.resolve() != real or not (real / ".git").is_file():
                         raise SourceChanged("A linked checkout moved during the backup")
                 created = snapshot(real, destination, self.state_dir / "staging", source_check=check_source)
+                self.created_match(check_id, created)
                 created.update(run_id=run_id, source=str(real))
                 if group == "linked":
                     created["target"] = item["target"]
@@ -1114,6 +1466,7 @@ class Hub:
                 self.lifecycle.emit("included_folder_archived", key=key, current=created, result="created",
                                     bytes=created["archive_bytes"], duration_ms=(time.monotonic() - started) * 1000)
             except SourceChanged:
+                self.deferred_since.setdefault(key, utc_now())
                 deferred.append({"repo": root.name, "repo_id": key, "reason": "source_changed_during_verification"})
                 self.lifecycle.emit("verification_deferred", key=key, run_id=run_id, stage="included_folders",
                                     reason="source_changed_during_verification", result="deferred")
@@ -1122,7 +1475,7 @@ class Hub:
             except Exception as error:
                 self.lifecycle.emit("included_folder_failed", key=key, run_id=run_id, severity="error", result="failed",
                                     error_type=type(error).__name__, error_code=getattr(error, "errno", None))
-                failures.append({"repo": root.name, "repo_id": key, "error": label + ": " + str(error)})
+                fail(label + ": " + str(error))
                 if name in saved[group]:
                     result[group][name] = saved[group][name]
         # Following Git: a removed checkout or folder is not an error. Its last verified
@@ -1140,9 +1493,7 @@ class Hub:
                     # verified archive in the set, start no countdown, and report the problem.
                     result[group][name] = entry
                     label = ("Included folder " if group == "linked" else "Linked checkout ") + name
-                    failures.append({"repo": root.name, "repo_id": key,
-                                     "error": label + " is unavailable (is its drive connected?). "
-                                              "Its last backup is kept."})
+                    fail(label + " is unavailable (is its drive connected?). Its last backup is kept.")
                     self.lifecycle.emit("outside_item_unavailable", key=key, run_id=run_id, result="kept")
                     continue
                 reason = "excluded" if name in present[group] else "removed"
@@ -1151,6 +1502,40 @@ class Hub:
                     "keep_until": (now + KEEP_WINDOW).isoformat() if self.retention == "latest" else None}
                 self.lifecycle.emit("outside_item_kept", key=key, run_id=run_id, reason=reason, result="kept")
         return {**result, "removed": removed}
+
+    def keep_outside_archives(self, key, previous, outside):
+        """Record folder and checkout archives that were verified before the repo's own backup failed.
+
+        Otherwise every retry would archive and upload them again. The repo's earlier archive
+        stays current, nothing is pruned, and no item enters its keep window here.
+        """
+        if not outside:
+            return
+        if not previous:
+            # Without a first backup there is no index entry to add them to; the next attempt reads this.
+            self.first_attempts[key] = {}
+            set_outside(self.first_attempts[key], outside)
+            self.save_first_attempts()
+            return
+        updated = dict(previous)
+        kept = {name: entry for name, entry in (previous.get("removed") or {}).items()
+                if name in outside["removed"]}
+        set_outside(updated, {**{group: {**(previous.get(group) or {}), **outside[group]}
+                                 for group in ("linked", "checkouts")}, "removed": kept})
+        with self.lock:
+            if self.index.get(key) is not previous or updated == previous:
+                return
+            self.index[key] = updated
+            try:
+                atomic_json(self.state_dir / "backups.json", self.index)
+            except OSError:
+                pass  # The failure that brought us here is already being reported.
+
+    def save_first_attempts(self):
+        try:
+            atomic_json(self.state_dir / "first-attempts.json", self.first_attempts)
+        except OSError:
+            pass  # At worst those folders are archived once more.
 
     def delete_kept(self, key, item_key, reason):
         """Delete one kept item's managed archives. The caller holds the backup lock."""
@@ -1347,38 +1732,65 @@ class Hub:
                                       error_code=item.get("error_code") if type(item.get("error_code")) is int else None)
             observed[request["id"]] = {**state, "archive": request["path"], "checked_at": checked}
         with self.lock:
+            progress = {key: (item["state"], item.get("percent"), item["archive"]) for key, item in observed.items()}
+            if progress != {key: (item.get("state"), item.get("percent"), item.get("archive"))
+                            for key, item in self.cloud_states.items()}:
+                self.upload_changed_at = time.monotonic()
             self.cloud_states = observed
             for row in self.status["repos"]:
                 row["cloud"] = self.cloud_for(row["id"], row.get("last_backup"))
             self.status["data_cloud"] = self.cloud_for("repohub-data", self.index.get("repohub-data"))
             self.status["cloud_checked_at"] = checked
-            self.status["cloud_poll_seconds"] = self.config.get("cloud_seconds", 5)
+            self.status["cloud_poll_seconds"] = self.cloud_interval()
             self.persist_status()
+        covered = json.dumps([copies, sorted(progress.items())], sort_keys=True)
+        cleaned, cleaned_at = self.cleaned
+        looked = covered == cleaned and time.monotonic() - cleaned_at < CLEANUP_SECONDS
+        if looked and not any(current.get("removed") for current in copies.values()):
+            return
         if self.backup_lock.acquire(blocking=False):
             try:
+                complete = True
                 for key, current in copies.items():
-                    if self.cloud_for(key, current).get("state") == "uploaded":
+                    if self.superseded(key, current):
+                        continue  # A backup finished during this check. The next check covers its archive.
+                    if not looked and self.cloud_for(key, current).get("state") == "uploaded":
                         try:
                             self.retain_current(key, current)
                         except Exception as e:
+                            complete = False
                             self.lifecycle.transition("retention_failed", key=key, current=current,
                                                       severity="error", result="deferred", error_type=type(e).__name__)
                             print("Retention cleanup deferred:", key, str(e), flush=True)
                     self.expire_kept(key)
+                if complete and not looked:
+                    self.cleaned = (covered, time.monotonic())
             finally:
                 self.backup_lock.release()
+
+    def cloud_interval(self):
+        """Check uploads closely while one is under way, and four times less often otherwise."""
+        close = self.config.get("cloud_seconds", 5)
+        confirmed = all(item.get("state") == "uploaded" for item in self.cloud_states.values())
+        if confirmed or time.monotonic() - self.upload_changed_at > UPLOAD_ACTIVE_SECONDS:
+            return close * 4
+        return close
+
+    def superseded(self, key, current):
+        """True when the saved set of archives is no longer the one this observation describes."""
+        with self.lock:
+            stored = self.index.get(key, {})
+            return (stored.get("archive") != current["archive"]
+                    or (stored.get("linked") or {}) != (current.get("linked") or {})
+                    or (stored.get("checkouts") or {}) != (current.get("checkouts") or {}))
 
     def retain_current(self, key, current):
         """Remove only managed superseded archives after verifying the retained copy."""
         if self.retention != "latest":
             self.lifecycle.transition("retention_decision", key=key, current=current, reason="keep_all", result="kept")
             return
-        with self.lock:
-            stored = self.index.get(key, {})
-            if (stored.get("archive") != current["archive"]
-                    or (stored.get("linked") or {}) != (current.get("linked") or {})
-                    or (stored.get("checkouts") or {}) != (current.get("checkouts") or {})):
-                raise ValueError("Refusing cleanup using a superseded upload observation")
+        if self.superseded(key, current):
+            raise ValueError("Refusing cleanup using a superseded upload observation")
         # The repo archive and each included folder or checkout archive form one retained set.
         groups = [(self.layout.directory(key), Path(current["archive"]), current["sha256"])]
         for group, name, _, _, entry in self.outside_parts(key, current):
@@ -1433,13 +1845,18 @@ class Hub:
             self.backup_lock.release()
             return False
         failures = []
+        carried = []
         deferred = []
         outcome = "complete"
         self.lifecycle.emit("backup_started", run_id=run_id, previous_run_id=self.status.get("backup", {}).get("run_id") or self.previous_backup_run,
                             reason=reason, mode="all" if keys is None else "selected")
         try:
             with self.lock:
-                self.status["backup"] = {"running": True, "started_at": utc_now(), "current_repo": None, "current_repo_id": None, "reason": reason, "run_id": run_id}
+                # Folders this run doesn't reach keep their earlier failures; a partial run can't clear them.
+                carried = [item for item in self.status["backup"].get("errors") or []
+                           if item.get("repo_id") in repositories or item.get("repo_id") == "repohub-data"]
+                self.status["backup"] = {"running": True, "started_at": utc_now(), "current_repo": None, "current_repo_id": None,
+                                         "reason": reason, "run_id": run_id, "errors": carried, "retrying": []}
                 self.persist_status()
             if self.setup_record.get('destination'):
                 require_destination(self.setup_record['destination'])
@@ -1448,6 +1865,10 @@ class Hub:
             backup_sources = {key: root for key, root in repositories.items() if keys is None or key in keys}
             backup_sources["repohub-data"] = self.data_dir
             for key, root in backup_sources.items():
+                if self.stopping.is_set():
+                    outcome = "failed" if failures else "partial"
+                    self.lifecycle.emit("backup_paused", run_id=run_id, reason="helper_stopped", result="partial")
+                    break  # Quitting waits for one archive, not for every remaining folder.
                 if expected_power is not None and power_source() != expected_power:
                     outcome = "failed_power_paused" if failures else "power_paused"
                     self.lifecycle.emit("backup_paused", run_id=run_id, reason="power_changed", result="partial")
@@ -1458,8 +1879,15 @@ class Hub:
                 with self.lock:
                     self.status["backup"]["current_repo"] = root.name
                     self.status["backup"]["current_repo_id"] = key
+                    # Show this folder's new attempt, while its problem stays open until it succeeds.
+                    self.status["backup"]["retrying"] = [item for item in carried if item["repo_id"] == key]
+                    retrying = self.status["backup"]["retrying"]
+                    waiting_failures = [item for item in carried if item["repo_id"] != key]
+                    self.status["backup"]["errors"] = waiting_failures + failures
                     self.persist_status()
+                    carried = waiting_failures
                 current_archive = None
+                previous, outside = None, {}
                 stage = "source_inspection"
                 repo_started = time.monotonic()
                 self.lifecycle.emit("repo_backup_started", key=key, run_id=run_id)
@@ -1471,14 +1899,15 @@ class Hub:
                     destination = self.setup.allocate(key, root)
                     require_source(root, canonical_only=True)
                     if key != "repohub-data":self.registry.require_workspace(key, root)
-                    entries = tree_entries(root)
+                    entries, left_out = self.folder_listing(key, root, fresh=True)
                     signature = fingerprint(entries)
                     with self.lock:
                         previous = self.index.get(key)
-                    outside = {}
+                    waiting = len(deferred)
                     if key != "repohub-data":
                         counted = (len(failures), len(deferred))
-                        outside = self.archive_outside(key, root, entries, previous, run_id, observe, failures, deferred)
+                        outside = self.archive_outside(key, root, entries, previous or self.first_attempts.get(key), run_id, observe, failures, deferred,
+                                                       full=reason == "manual")
                         if len(failures) > counted[0]:
                             outcome = "failed"
                         elif len(deferred) > counted[1] and outcome == "complete":
@@ -1489,7 +1918,11 @@ class Hub:
                     if previous and self.layout.contains(key, previous['archive']) and Path(previous["archive"]).is_file():
                         try:
                             observe("existing_verification")
-                            verified = verify_current(root, previous)
+                            # A scheduled run needs no second full read of a folder that was just checked.
+                            verified = None if reason == "manual" else self.recent_match(key, previous, entries)
+                            if not verified:
+                                verified = self.verify_folder(key, root, previous, left_out or [])
+                                self.remember(key, verified)
                         except SourceChanged:
                             raise  # Handled as a typed deferral outside the archive-repair path.
                         except OSError as error:
@@ -1510,12 +1943,14 @@ class Hub:
                             self.lifecycle.emit("archive_repair_needed", key=key, run_id=run_id,
                                                 previous_archive_ref=diagnostic_ref(previous["archive"]), error_type=type(error).__name__)
                             pass  # Replace a corrupt copy from the intact source; do not prune first.
+                    if self.stopping.is_set():
+                        raise HelperStopping()
                     if key != "repohub-data":self.registry.require_workspace(key, root)
                     if (verified and self.layout.contains(key, previous['archive'])
                             and (verified["state"] == "matched" or verified.get("ignored_finder_only") is True)):
                         with self.lock:
-                            self.verifications[key] = verified
                             previous["content_signature"] = verified["archive_content_signature"]
+                            set_left_out(previous, left_out)
                             set_outside(previous, outside)
                             atomic_json_if_changed(self.state_dir / "backups.json", self.index)
                         self.lifecycle.emit("archive_reused", key=key, run_id=run_id,
@@ -1526,6 +1961,8 @@ class Hub:
                         atomic_json_if_changed(self.backups / "index.json", self.index)
                         self.retain_current(key, previous)
                         self.expire_kept(key)
+                        if len(deferred) == waiting:
+                            self.deferred_since.pop(key, None)
                         self.lifecycle.emit("repo_backup_finished", key=key, run_id=run_id, result="reused",
                                             archive_ref=diagnostic_ref(previous["archive"]), duration_ms=(time.monotonic()-repo_started)*1000)
                         continue
@@ -1535,30 +1972,47 @@ class Hub:
                         if self.setup_record.get('destination'):
                             require_destination(self.setup_record['destination'])
                         LayoutTransaction.safe_target(self.backups, destination)
+                    def check_left_out():
+                        if left_out and not rebuildable.still_rebuildable(root, left_out):
+                            raise SourceChanged("A folder that was left out changed during the backup; retry later")
                     result = snapshot(root, destination, self.state_dir / "staging", expected=signature,
-                                      observe=observe, source_check=check_context)
+                                      observe=observe, source_check=check_context, after_archive=check_left_out,
+                                      leave_out=rebuildable.frozen(left_out) if left_out else None)
                     current_archive = result["archive"]
+                    self.created_match(key, result)
                     self.lifecycle.emit("archive_verified", key=key, run_id=run_id, archive_ref=diagnostic_ref(current_archive),
                                         backup_hash_ref=diagnostic_ref(result["sha256"]), result="verified")
                     result["run_id"] = run_id
                     result["name"] = root.name
                     set_outside(result, outside)
+                    set_left_out(result, left_out)
                     observe("index_publication")
                     with self.lock:
                         self.index[key] = result
+                        if self.first_attempts.pop(key, None):
+                            self.save_first_attempts()
                         atomic_json(self.state_dir / "backups.json", self.index)
                         atomic_json(self.backups / "index.json", self.index)
+                        self.upload_check_due.set()
                         if key == "repohub-data":
                             self.status["data_backup"] = result
-                        self.verifications[key] = {"state": "matched", "checked_at": utc_now(),
-                                                   "signature": result["signature"], "archive": result["archive"],
-                                                   "archive_stamp": archive_stamp(result["archive"])}
                     observe("retention")
                     self.retain_current(key, result)
                     self.expire_kept(key)
+                    if len(deferred) == waiting:
+                        self.deferred_since.pop(key, None)
                     self.lifecycle.emit("repo_backup_finished", key=key, current=result, result="created",
                                         bytes=result["archive_bytes"], duration_ms=(time.monotonic()-repo_started)*1000)
+                except HelperStopping:
+                    # Not a failure and not an attempt: this folder stays due, with its earlier problem.
+                    outcome = "failed" if failures else "partial"
+                    self.keep_outside_archives(key, previous, outside)
+                    carried = carried + retrying
+                    if attempted_keys is not None and key in attempted_keys:
+                        attempted_keys.remove(key)
                 except SourceChanged:
+                    self.keep_outside_archives(key, previous, outside)
+                    carried = carried + retrying  # Waiting for files to settle doesn't solve an earlier failure.
                     # A changing source cannot establish a consistent comparison.
                     # Preserve the archive and the attempt history, without making
                     # later successful scans inherit a permanent backup error.
@@ -1566,6 +2020,7 @@ class Hub:
                         outcome = "deferred"
                     deferred.append({"repo": root.name, "repo_id": key,
                                      "reason": "source_changed_during_verification"})
+                    self.deferred_since.setdefault(key, utc_now())
                     verification = {"state": "changing", "checked_at": utc_now(),
                                     "reason": "source_changed_during_verification"}
                     with self.lock:
@@ -1579,6 +2034,7 @@ class Hub:
                                         reason="source_changed_during_verification", result="deferred")
                 except Exception as e:
                     outcome = "failed"
+                    self.keep_outside_archives(key, previous, outside)
                     self.lifecycle.emit("repo_backup_failed", key=key, run_id=run_id, stage=stage, archive_ref=diagnostic_ref(current_archive),
                                         severity="error", result="failed", error_type=type(e).__name__,
                                         error_code=getattr(e, "errno", None), duration_ms=(time.monotonic()-repo_started)*1000)
@@ -1592,20 +2048,22 @@ class Hub:
                         "macOS manages iCloud upload." if deferred else
                         "Archives verified locally. macOS manages iCloud upload.")
                 self.status["backup"] = {"running": False, "finished_at": utc_now(), "run_id": run_id,
-                                         "errors": failures, "deferred": deferred,
+                                         "errors": carried + failures, "deferred": deferred,
                                          "note": note}
+                self.status["data_deferred_since"] = self.deferred_since.get("repohub-data")
                 self.persist_status()
         except Exception as e:
             outcome = "failed"
             self.lifecycle.emit("backup_failed", run_id=run_id, severity="error", error_type=type(e).__name__)
             with self.lock:
-                self.status["backup"] = {"running": False, "finished_at": utc_now(), "run_id": run_id, "errors": [{"error": str(e)}]}
+                self.status["backup"] = {"running": False, "finished_at": utc_now(), "run_id": run_id, "errors": carried + failures + [{"error": str(e)}]}
                 self.persist_status()
         finally:
             self.lifecycle.emit("backup_finished", run_id=run_id, result=outcome, duration_ms=(time.monotonic()-started)*1000)
             self.backup_lock.release()
-            self.scan()
-            if reason == "manual":
+            if not self.stopping.is_set():
+                self.scan()
+            if reason == "manual" and not self.stopping.is_set():
                 with self.lock:
                     unsettled = self.unsettled_repo_ids()
                     if keys is None and unsettled:
@@ -1658,6 +2116,13 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps(data).encode()
         elif isinstance(data, str):
             data = data.encode()
+        try:
+            self.write_reply(data, status, kind, csp)
+        except ConnectionError:
+            # The panel closed or timed out before the reply. Nobody is left to tell.
+            self.close_connection = True
+
+    def write_reply(self, data, status, kind, csp):
         self.send_response(status)
         self.send_header("Content-Type", kind + ("; charset=utf-8" if kind.startswith("text/") else ""))
         self.send_header("Content-Length", str(len(data)))
@@ -1680,6 +2145,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(self.hub.repo_settings_status(path.removeprefix("/api/repo-settings/")))
             if path.startswith("/api/outside/"):
                 return self.send(self.hub.outside_status(path.removeprefix("/api/outside/")))
+            if path == "/api/skipping" or path.startswith("/api/skipping/"):
+                return self.send(self.hub.skipping_status(path.removeprefix("/api/skipping").removeprefix("/") or None))
+            if path == "/api/restore" or path.startswith("/api/restore/"):
+                key = path.removeprefix("/api/restore").removeprefix("/") or None
+                return self.send({"backups": self.hub.restores.choices(key), **self.hub.restores.status()})
             if path == "/api/readiness":
                 return self.send(self.hub.readiness_status())
             if path == "/api/workspaces":
@@ -1715,6 +2185,8 @@ class Handler(BaseHTTPRequestHandler):
                       "/menu-appearance.js": "menu-appearance.js",
                       "/update-channels.js": "update-channels.js",
                       "/outside-items.js": "outside-items.js",
+                      "/restore.js": "restore.js", "/rebuildable.js": "rebuildable.js",
+                      "/drive-copies.js": "drive-copies.js",
                       "/setup.html": "setup.html", "/setup.js": "setup.js", "/setup.css": "setup.css",
                       "/report.css": "report.css", "/report-preview.js": "report-preview.js", "/repo-status.js": "repo-status.js", "/diagnostics-client.js": "diagnostics-client.js"}
             if path not in routes:
@@ -1791,6 +2263,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(value, 202)
                 except FileExistsError as error:
                     return self.send({'error': str(error)}, 409)
+            if path in {"/api/restore/start", "/api/restore/cancel"}:
+                try:
+                    return self.send(self.hub.restores.start(payload) if path.endswith("/start")
+                                     else self.hub.restores.cancel(payload), 202)
+                except FileExistsError as e:
+                    return self.send({"error": str(e)}, 409)
+            if path == "/api/skipping":
+                try:
+                    return self.send(self.hub.save_skipping(payload))
+                except FileExistsError as e:
+                    return self.send({"error": str(e)}, 409)
             if path.startswith("/api/outside/") and path.endswith("/remove"):
                 try:
                     return self.send(self.hub.remove_kept(
@@ -1921,6 +2404,11 @@ class ThreadingHTTPServer(StandardThreadingHTTPServer):
         self.server_name = "127.0.0.1"
         self.server_port = self.server_address[1]
 
+    def handle_error(self, request, client_address):
+        # A client that hangs up while its request is being read is ordinary, not a crash.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
 
 
 def port_conflict(hub, port, own):
@@ -1944,11 +2432,32 @@ def port_conflict(hub, port, own):
     return record
 
 
+def claim_port(config, release):
+    """Reserve the helper port, or report who holds it and exit without touching saved state."""
+    port = config.get("port", 8767)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler, bind_and_activate=False)
+    try:
+        server.server_bind()
+        return server
+    except OSError as error:
+        server.server_close()
+        if error.errno != errno.EADDRINUSE:
+            raise
+    # Another RepoHub copy (or another program) owns the port. Record it for the
+    # app and the update watchdog instead of exiting with an unexplained traceback.
+    state = Path(config["state_dir"]).resolve()
+    observer = SimpleNamespace(state_dir=state, diagnostics=DiagnosticLog(state / "diagnostics"))
+    conflict = port_conflict(observer, port, release or None)
+    print("Helper port %d is in use (%s); this helper is exiting." % (port, conflict["reason"]), flush=True)
+    raise SystemExit(75)
+
+
 def watch_parent(hub, parent, getppid=os.getppid, interval=2.0, stop=None):
     """A bundled helper belongs to the app that started it; never outlive it holding the port."""
     stop = stop or (lambda: os._exit(0))
     while getppid() == parent:
         time.sleep(interval)
+    hub.stopping.set()
     hub.backup_lock.acquire()  # An in-flight archive publication finishes first.
     hub.diagnostics.emit("helper_parent_exited", result="complete", reason="parent_exited")
     stop()
@@ -1971,9 +2480,12 @@ def main():
         release = load_json(Path(__file__).parent.parent / 'release.json', {})
         if str(release.get('bundle_id', '')).startswith('com.leogoldberg.repohub.test.'):
             config['_setup_test_cloud_root'] = str(Path(config['state_dir']).parent / 'cloud')
-    hub = Hub(config)
+    release = load_json(Path(__file__).parent.parent / "release.json", {}) if args.bundled else {}
+    # Only the copy that owns the port may touch saved state: a second copy's startup would
+    # otherwise delete the archive the running copy is still writing.
+    server = None if args.backup_once else claim_port(config, release)
+    hub = Hub(config, owns_staging=not args.backup_once)
     if args.bundled:
-        release = load_json(Path(__file__).parent.parent / "release.json", {})
         hub.application_release = {key: release[key] for key in
                                    ("source_revision", "build", "bundle_id")}
         # Reports and exports say which release produced them, not a fixed "0.1.0".
@@ -1986,32 +2498,23 @@ def main():
         def stop_for_update(signum, frame):
             # A newly started backup can race the native idle check. Wait for
             # its actual lock instead of terminating an archive publication.
+            hub.stopping.set()
             hub.backup_lock.acquire()
             hub.diagnostics.emit("update_checkpoint", result="complete", reason="helper_stopped")
             raise SystemExit(0)
         signal.signal(signal.SIGTERM, stop_for_update)
-    port = config.get("port", 8767)
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    except OSError as error:
-        if error.errno != errno.EADDRINUSE:
-            raise
-        # Another RepoHub copy (or another program) owns the port. Record it for the
-        # app and the update watchdog instead of exiting with an unexplained traceback.
-        conflict = port_conflict(hub, port, getattr(hub, "application_release", None))
-        print("Helper port %d is in use (%s); this helper is exiting." % (port, conflict["reason"]), flush=True)
-        raise SystemExit(75)
     if args.bundled:
         (hub.state_dir / "helper-conflict.json").unlink(missing_ok=True)
         parent = os.getppid()
         if parent != 1:
             threading.Thread(target=watch_parent, args=(hub, parent), daemon=True).start()
     server.hub = hub
+    server.server_activate()  # Requests are accepted only once the helper can answer them.
     def scans():
         while True:
             time.sleep(config.get("scan_seconds", 30))
             try:
-                hub.scan(deep=not hub.public_status()["backup"].get("running"))
+                hub.scan(deep=not hub.status["backup"].get("running"))
             except Exception as e:
                 hub.diagnostics.emit("runtime_error", stage="scan", error_type=type(e).__name__)
                 print("Scan failed:", e, flush=True)
@@ -2022,6 +2525,11 @@ def main():
             except Exception as e:
                 hub.diagnostics.emit("runtime_error", stage="scheduler", error_type=type(e).__name__)
                 print("Backup scheduler failed:", e, flush=True)
+            try:  # Kept apart, so a problem here can never keep a backup from starting.
+                hub.restores.practice.tick(lambda: hub.power, lambda: hub.status["backup"].get("running"))
+            except Exception as e:
+                hub.diagnostics.emit("runtime_error", stage="practice_restore", error_type=type(e).__name__)
+                print("Practice restore failed:", e, flush=True)
             time.sleep(15)
     threading.Thread(target=scans, daemon=True).start()
     threading.Thread(target=backups, daemon=True).start()
@@ -2033,7 +2541,9 @@ def main():
             except Exception as e:
                 hub.diagnostics.emit("runtime_error", stage="cloud", error_type=type(e).__name__)
                 print("Upload-status check failed:", e, flush=True)
-            time.sleep(max(1, config.get("cloud_seconds", 5) - (time.monotonic() - started)))
+            pause = hub.cloud_interval() - (time.monotonic() - started)
+            hub.upload_check_due.wait(max(1, pause))
+            hub.upload_check_due.clear()
     threading.Thread(target=cloud_checks, daemon=True).start()
     server.serve_forever()
 

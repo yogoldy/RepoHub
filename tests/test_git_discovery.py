@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from git_discovery import GitDiscovery
+import safe_git
 from workspace_registry import source_identity
 
 
@@ -33,12 +34,48 @@ class DiscoveryTests(unittest.TestCase):
         self.assertNotEqual(scan.status()['state'], 'running')
         return scan.status()
 
+    def without_developer_tools(self):
+        """A new Mac: /usr/bin/git is a placeholder that opens an install dialog, and xcode-select finds nothing."""
+        real, started = subprocess.run, []
+
+        def run(command, *arguments, **options):
+            started.append(command[0])
+            if command[0] == '/usr/bin/xcode-select':
+                return subprocess.CompletedProcess(command, 2, '', 'xcode-select: error: unable to get active developer directory')
+            return real(command, *arguments, **options)
+        for each in (patch.dict(safe_git.tools, {'asked_at': None, 'found': False}), patch('subprocess.run', side_effect=run),
+                     patch('sys.platform', 'darwin'), patch('git_discovery.shutil.which', return_value='/usr/bin/git')):
+            each.start(); self.addCleanup(each.stop)
+        return started
+
+    def test_a_mac_without_developer_tools_is_never_asked_to_install_them(self):
+        first = self.repo('App')
+        started = self.without_developer_tools()
+        scan = GitDiscovery([]); scan.start(str(self.parent))
+        result = self.wait(scan)
+        self.assertEqual([row['reason'] for row in result['warnings']], ['git_unavailable'])
+        self.assertEqual(result['results'], [])
+        for _ in range(2):
+            with self.assertRaises(FileNotFoundError):
+                safe_git.run_git(first, 'status')
+        self.assertEqual(started, ['/usr/bin/xcode-select'], 'asked once, and Git itself was never started')
+
+    def test_tools_that_are_installed_later_are_found_again(self):
+        path = self.repo('App')
+        started = self.without_developer_tools()
+        self.assertFalse(safe_git.git_works())
+        safe_git.tools['asked_at'] -= safe_git.TOOLS_SECONDS + 1
+        self.assertFalse(safe_git.git_works())
+        self.assertEqual(len(started), 2)
+        safe_git.tools.update(found=True)
+        self.assertEqual(safe_git.run_git(path, 'rev-parse', '--is-inside-work-tree').stdout.strip(), b'true')
+
     def test_recursive_candidates_do_not_modify_sources_and_show_unsupported_layouts(self):
-        first = self.repo('Client/App'); nested = self.repo('Client/App/child')
+        first = self.repo('Group/App'); nested = self.repo('Group/App/child')
         (self.parent / 'ordinary').mkdir()
         bad = self.parent / 'bad'; bad.mkdir(); (bad / '.git').write_text('not Git')
         external = self.parent / 'worktree'; external.mkdir()
-        (external / '.git').write_text('gitdir: ../Client/App/.git')
+        (external / '.git').write_text('gitdir: ../Group/App/.git')
         linked = self.repo('linked-objects')
         (linked / '.git/objects').rename(self.base / 'external-objects')
         (linked / '.git/objects').symlink_to(self.base / 'external-objects')

@@ -12,6 +12,10 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var unavailableSince: Date?
     var notificationsEnabled: Bool { UserDefaults.standard.object(forKey: "notificationsEnabled") as? Bool ?? true }
     var polling: Timer?
+    var lastPoll = Date.distantPast
+    var backupRunning = false
+    var lastStatus: [String: Any]?
+    var lastStatusAt = Date.distantPast
     var sourcePicker: NSOpenPanel?
     var setupWebView: WKWebView?
     var offeredSetup = false
@@ -22,6 +26,8 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var lastAppliedStatusGeneration = 0
     var address = URL(string: "http://127.0.0.1:8767/")!
     var reportedConflict = false
+    var drive: DriveCopies?
+    let driveDialogs = DriveDialogs()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if PackagedApplication.enabled, let other = NSRunningApplication.runningApplications(
@@ -43,6 +49,13 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 address = application.address
                 try application.startHelper()
                 updates = AppUpdates(application: application)
+                updates?.helperActivity = { [weak self] in
+                    guard let self = self else { return .unavailable }
+                    return HelperActivity.from(status: self.lastStatus, age: Date().timeIntervalSince(self.lastStatusAt))
+                }
+                drive = application.driveSetup(openBrowser: { NSWorkspace.shared.open($0) })
+                    .map { DriveCopies(setup: $0, person: driveDialogs) }
+                drive?.changed = { [weak self] in self?.showDrive() }
             } catch {
                 let alert = NSAlert()
                 alert.messageText = "RepoHub could not start this app version."
@@ -85,13 +98,71 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let appItem = NSMenuItem()
         appItem.submenu = menu
         mainMenu.addItem(appItem)
+        mainMenu.addItem(editMenu())
         NSApp.mainMenu = mainMenu
         UNUserNotificationCenter.current().delegate = self
         updateNotificationStatus()
         pollStatus()
-        polling = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.pollStatus() }
+        polling = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.pollIfDue() }
+        polling?.tolerance = 1
         // Opening the panel at every login would be intrusive; a login launch stays in the menu bar.
         if !CommandLine.arguments.contains("--background") && !LoginItem.launchedAsLoginItem() { showPopover() }
+    }
+
+    /// The menu isn't visible, but without it Command-V does nothing in a dialog's text field.
+    func editMenu() -> NSMenuItem {
+        let menu = NSMenu(title: "Edit")
+        menu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        menu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        menu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        menu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let item = NSMenuItem()
+        item.submenu = menu
+        return item
+    }
+
+    // MARK: - Google Drive copies
+
+    /// Give the panel what it shows, directly. None of this goes through the local web server.
+    func showDrive() {
+        guard hasLoadedMenu, let drive = drive,
+              let data = try? JSONSerialization.data(withJSONObject: drive.shown()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        popoverWebView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('repoHubDrive',{detail:" + json + "}))")
+    }
+
+    func driveAction(_ command: DriveCommand) {
+        guard let drive = drive else { return }
+        switch command {
+        case .show: showDrive()
+        case .cancel: drive.cancel()
+        case .showRestored:
+            if let path = drive.restored?["path"] as? String, !NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") {
+                finderNotice("The restored folder was moved or renamed.")
+            }
+        default:
+            Task {
+                switch command {
+                case .link: await drive.link()
+                case .reconnect(let account): await drive.link(expected: account)
+                case .unlink(let account): await drive.unlink(account)
+                case .makeCode: await drive.makeCode()
+                case .tryAgain: await drive.tryAgain()
+                case .startOver: await drive.startOver()
+                case .find(let account): await drive.find(in: account)
+                case .restore(let account, let file): await drive.restore(account: account, file: file)
+                case .delete(let copy): await drive.deleteCopy(copy)
+                case .choose(let repo, let account):
+                    // The name comes from the helper's own list, so a page can't show another one.
+                    let repos = lastStatus?["repos"] as? [[String: Any]] ?? []
+                    if let name = repos.first(where: { $0["id"] as? String == repo })?["name"] as? String {
+                        await drive.choose(repo: repo, name: name, account: account)
+                    }
+                case .show, .cancel, .showRestored: break
+                }
+                if command != .tryAgain { showPopover() }
+            }
+        }
     }
 
     // MARK: - Start at login
@@ -125,7 +196,16 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         LoginItem.writeState(state, to: packaged.stateDirectory)
     }
 
+    /// Poll every 5 seconds while someone is looking, work is under way or the helper isn't ready.
+    /// Otherwise only the menu bar symbol depends on it, and every 15 seconds is enough.
+    func pollIfDue() {
+        let watching = popover.isShown || setupWebView != nil || !hasLoadedMenu
+            || unavailableSince != nil || backupRunning
+        if watching || Date().timeIntervalSince(lastPoll) >= 14 { pollStatus() }
+    }
+
     func pollStatus() {
+        lastPoll = Date()
         statusGeneration += 1
         let generation = statusGeneration
         updateNotificationStatus()
@@ -140,6 +220,7 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 guard generation > self.lastAppliedStatusGeneration else { return }
                 self.lastAppliedStatusGeneration = generation
                 guard error == nil, let status = status else {
+                    self.lastStatus = nil
                     self.statusItem.button?.title = " !"
                     self.statusItem.button?.toolTip = "Repo Hub: backup helper unavailable"
                     self.statusItem.button?.setAccessibilityLabel("RepoHub: backup helper unavailable")
@@ -178,6 +259,9 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     }
                 }
                 self.unavailableSince = nil
+                self.lastStatus = status
+                self.lastStatusAt = Date()
+                self.backupRunning = (status["backup"] as? [String: Any])?["running"] as? Bool == true
                 if !self.offeredSetup, let setup = status["setup"] as? [String: Any],
                    setup["configured"] as? Bool != true || setup["reviewed"] as? Bool != true {
                     self.offeredSetup = true
@@ -185,6 +269,7 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 }
                 let repos = status["repos"] as? [[String: Any]] ?? []
                 self.manageLoginItem(status: status)
+                self.drive?.tick(backupRunning: self.backupRunning)
                 self.renderMenuBar(status: status, generation: generation)
                 self.notifyProblems(status["problems"] as? [[String: Any]] ?? [])
                 self.notifyReadyBackups(repos)
@@ -288,8 +373,8 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func notifyReadyBackups(_ repos: [[String: Any]]) {
         guard notificationsEnabled, !notificationInFlight else { return }
-        let seen = Set(UserDefaults.standard.stringArray(forKey: "notifiedBackups") ?? [])
-        let ready = BackupReadiness.pendingNotifications(repos, seen: seen)
+        let history = UserDefaults.standard.stringArray(forKey: "notifiedBackups") ?? []
+        let ready = BackupReadiness.pendingNotifications(repos, seen: Set(history))
         guard !ready.isEmpty else { return }
         notificationInFlight = true
         UNUserNotificationCenter.current().getNotificationSettings { settings in
@@ -300,14 +385,15 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 }
                 let content = UNMutableNotificationContent()
                 content.title = ready.count == 1 ? "\(ready[0].name) backup ready" : "\(ready.count) backups ready"
-                content.body = "Hashes verified. macOS confirmed the iCloud upload." + (ready.count > 1 ? "\n" + ready.map { $0.name }.joined(separator: ", ") : "")
+                content.body = "Checked and uploaded to iCloud." + (ready.count > 1 ? "\n" + ready.map { $0.name }.joined(separator: ", ") : "")
                 content.sound = .default
                 let request = UNNotificationRequest(identifier: "repohub-ready-" + UUID().uuidString, content: content, trigger: nil)
                 UNUserNotificationCenter.current().add(request) { error in
                     DispatchQueue.main.async {
                         self.notificationInFlight = false
                         if error == nil {
-                            UserDefaults.standard.set(Array(seen.union(ready.map { $0.key })), forKey: "notifiedBackups")
+                            UserDefaults.standard.set(NoticeHistory.adding(ready.map { $0.key }, to: history,
+                                keeping: BackupReadiness.currentKeys(repos)), forKey: "notifiedBackups")
                         } else { print("Completion notification failed:", error!.localizedDescription) }
                     }
                 }
@@ -318,8 +404,8 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func notifyProblems(_ problems: [[String: Any]]) {
         guard notificationsEnabled, !notificationInFlight else { return }
         let defaults = UserDefaults.standard
-        let seen = Set(defaults.stringArray(forKey: "notifiedProblems") ?? [])
-        let ready = ProblemAlerts.pending(problems, seen: seen,
+        let history = defaults.stringArray(forKey: "notifiedProblems") ?? []
+        let ready = ProblemAlerts.pending(problems, seen: Set(history),
             lastNotice: defaults.double(forKey: "lastProblemNotice"), now: Date().timeIntervalSince1970)
         guard !ready.isEmpty else { return }
         notificationInFlight = true
@@ -338,7 +424,8 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     DispatchQueue.main.async {
                         self.notificationInFlight = false
                         if error == nil {
-                            defaults.set(Array(seen.union(ready.compactMap { $0["id"] as? String })), forKey: "notifiedProblems")
+                            defaults.set(NoticeHistory.adding(ready.compactMap { $0["id"] as? String }, to: history,
+                                keeping: Set(problems.compactMap { $0["id"] as? String })), forKey: "notifiedProblems")
                             defaults.set(Date().timeIntervalSince1970, forKey: "lastProblemNotice")
                         } else { print("Problem notification failed:", error!.localizedDescription) }
                     }
@@ -360,6 +447,7 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard let button = statusItem.button else { return }
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        pollStatus()
         let activeView = setupWebView ?? popoverWebView!
         activeView.window?.title = setupWebView == nil ? "Repo Hub Backups" : "RepoHub Setup"
         activeView.window?.makeKey()
@@ -376,6 +464,8 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         case .openBackups: openBackups()
         case .openRepo:
             if let body = message.body as? [String: Any], let id = body["repo_id"] as? String { openRepository(id) }
+        case .showRestored:
+            if let body = message.body as? [String: Any], let id = body["restore_id"] as? String { showRestored(id) }
         case .requestNotifications:
             UserDefaults.standard.set(true, forKey: "notificationsEnabled")
             requestNotifications()
@@ -390,6 +480,8 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             if let body = message.body as? [String: Any] { updateChannel(action: action, body: body) }
         case .getMenuAppearance, .saveMenuAppearance:
             if let body = message.body as? [String: Any] { menuAppearance(action: action, body: body) }
+        case .drive:
+            if let body = message.body as? [String: Any], let command = DriveCommand.parse(body) { driveAction(command) }
         case .openSetup: openSetup()
         case .closeSetup: closeSetup()
         case .chooseRepoHome, .chooseRepoFolders, .chooseBackupDestination, .chooseDiscoveryParent:
@@ -541,6 +633,23 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }.resume()
     }
 
+    func showRestored(_ id: String) {
+        var request = URLRequest(url: address.appendingPathComponent("api/status"))
+        request.timeoutInterval = 8
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            let status = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let target = status.flatMap { MenuBridge.restoredFolderURL(id: id, status: $0) }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200, let target = target else {
+                    self.finderNotice("The restored folder was moved or renamed.")
+                    return
+                }
+                if !NSWorkspace.shared.selectFile(target.path, inFileViewerRootedAtPath: "") { self.finderNotice("Finder could not show the restored folder.") }
+            }
+        }.resume()
+    }
+
     @objc func openBackups() {
         var request = URLRequest(url: address.appendingPathComponent("api/status"))
         request.timeoutInterval = 8
@@ -560,6 +669,7 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func checkForUpdates() { updates?.checkForUpdates() }
     @objc func quit() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) {
+        drive?.stop()
         packaged?.stopHelper()
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

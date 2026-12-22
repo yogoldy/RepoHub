@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 
+from safe_git import git_works
 from workspace_registry import source_identity
 
 
@@ -98,6 +99,8 @@ class GitDiscovery:
 
     def run(self, parent, identity, protected):
         git = shutil.which('git')
+        if not git_works(git):
+            git = None
         started = time.monotonic()
         maximum, depth_limit, result_limit, deadline = self.limits
         stack = [(parent, 0)]

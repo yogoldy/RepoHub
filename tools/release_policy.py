@@ -3,6 +3,7 @@ import re
 
 REPOSITORY = 'yogoldy/RepoHub'
 FEED_URL = f'https://github.com/{REPOSITORY}/releases/latest/download/appcast.xml'
+MAXIMUM_SKIP = 50
 RETAIN_PACKAGES = 4  # Current plus three historical packages; Git tags remain.
 TAG = re.compile(r'repohub-v(0\.[0-9]+\.[0-9])-b([1-9][0-9]*)')
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -33,10 +34,20 @@ def release_number(release):
     return int(match[2]) if match else None
 
 
-def release_plan(releases, revision):
+def next_build(releases, minimum=None):
+    """The next unused number, or a higher one so that Macs running local test builds are offered it too."""
     # Failed drafts reserve their number, avoiding accidental overwrite on retry.
     build = max((release_number(item) or 0 for item in releases), default=0) + 1
-    return plan_for_build(build, revision)
+    if minimum is None:
+        return build
+    # A skipped number can't be used later, so a mistyped one must not skip hundreds.
+    if type(minimum) is not int or not build <= minimum <= build + MAXIMUM_SKIP:
+        raise ValueError('minimum_build_out_of_range')
+    return minimum
+
+
+def release_plan(releases, revision):
+    return plan_for_build(next_build(releases), revision)
 
 
 def plan_for_build(build, revision):
