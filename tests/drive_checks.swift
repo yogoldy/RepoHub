@@ -196,13 +196,38 @@ import Security
         let other = try RecoveryCode(tools: age).create()
         person.codes = ["nonsense", other.code, code]
         person.notices = []
-        await drive.restore(account: "1001", file: saved["file_id"] as! String)
+        await drive.restore(account: "1001", files: [saved["file_id"] as! String])
         precondition(person.notices.count == 2, "\(person.notices)")
         let path = drive.restored!["path"] as! String
         let notes = try String(contentsOfFile: path + "/notes.txt", encoding: .utf8)
         precondition(notes == "synthetic contents")
         precondition((drive.shown()["restored"] as! [String: Any])["path"] == nil)
         precondition(!filesContain(code))
+
+        // A new Mac asks once for the code, brings back what isn't back yet under its own name, and shows no dialog about it.
+        var timesAsked = 0
+        person.whenAskedForCode = { timesAsked += 1 }
+        person.codes = [code]
+        let noticesBefore = person.notices.count
+        await drive.restore(account: "1001", files: nil, newMac: true)
+        precondition(timesAsked == 0, "Everything is back already")
+        let again2 = DriveCopies(setup: setup, person: person)
+        await again2.restore(account: "1001", files: nil, newMac: true)
+        precondition(timesAsked == 1 && person.notices.count == noticesBefore)
+        let back = (again2.shown()["results"] as! [String: [String: Any]])[saved["file_id"] as! String]!
+        precondition(back["result"] as? String == "restored" && back["folder"] as? String == "Example" && back["path"] == nil, "\(back)")
+        person.whenAskedForCode = {}
+        person.codes = []
+
+        // Linking to get folders back explains no extra copy.
+        person.asked = []
+        let unlinked = DriveCopies(setup: DriveCopies.Setup(
+            google: accounts, vault: vault, code: setup.code, worker: setup.worker, stateDirectory: base.appendingPathComponent("new-mac"),
+            restoreDirectory: setup.restoreDirectory, openBrowser: setup.openBrowser), person: person)
+        person.agrees = false
+        await unlinked.link(toRestore: true)
+        person.agrees = true
+        precondition(!person.asked.contains("first use") && person.asked.count == 1, "\(person.asked)")
 
         // A sign-in that Google withdrew is reported, and signing in again repairs it.
         _ = await control(["forget_tokens": true])

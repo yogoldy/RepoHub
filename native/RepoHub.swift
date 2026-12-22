@@ -134,32 +134,36 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     /// Give the panel what it shows, directly. None of this goes through the local web server.
     func showDrive() {
-        guard hasLoadedMenu, let drive = drive,
-              let data = try? JSONSerialization.data(withJSONObject: drive.shown()),
+        guard let drive = drive, let data = try? JSONSerialization.data(withJSONObject: drive.shown()),
               let json = String(data: data, encoding: .utf8) else { return }
-        popoverWebView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('repoHubDrive',{detail:" + json + "}))")
+        for view in [hasLoadedMenu ? popoverWebView : nil, setupWebView] {
+            view?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('repoHubDrive',{detail:" + json + "}))")
+        }
     }
 
-    func driveAction(_ command: DriveCommand) {
+    /// `newMac`: asked for before this Mac is set up, to get folders back.
+    func driveAction(_ command: DriveCommand, newMac: Bool = false) {
         guard let drive = drive else { return }
         switch command {
         case .show: showDrive()
         case .cancel: drive.cancel()
-        case .showRestored:
-            if let path = drive.restored?["path"] as? String, !NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") {
+        case .showRestored(let file):
+            let restored = file == nil ? drive.restored : drive.results[file!]
+            if let path = restored?["path"] as? String, !NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") {
                 finderNotice("The restored folder was moved or renamed.")
             }
         default:
             Task {
                 switch command {
-                case .link: await drive.link()
+                case .link: await drive.link(toRestore: newMac)
                 case .reconnect(let account): await drive.link(expected: account)
                 case .unlink(let account): await drive.unlink(account)
                 case .makeCode: await drive.makeCode()
                 case .tryAgain: await drive.tryAgain()
                 case .startOver: await drive.startOver()
                 case .find(let account): await drive.find(in: account)
-                case .restore(let account, let file): await drive.restore(account: account, file: file)
+                case .restore(let account, let file): await drive.restore(account: account, files: [file], newMac: newMac)
+                case .restoreAll(let account): await drive.restore(account: account, files: nil, newMac: true)
                 case .delete(let copy): await drive.deleteCopy(copy)
                 case .choose(let repo, let account):
                     // The name comes from the helper's own list, so a page can't show another one.
@@ -513,10 +517,10 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         case .getMenuAppearance, .saveMenuAppearance:
             if let body = message.body as? [String: Any] { menuAppearance(action: action, body: body) }
         case .drive:
-            if let body = message.body as? [String: Any], let command = DriveCommand.parse(body) { driveAction(command) }
+            if let body = message.body as? [String: Any], let command = DriveCommand.parse(body) { driveAction(command, newMac: isSetup) }
         case .openSetup: openSetup()
         case .closeSetup: closeSetup()
-        case .chooseRepoHome, .chooseRepoFolders, .chooseBackupDestination, .chooseDiscoveryParent:
+        case .chooseRepoHome, .chooseRepoFolders, .chooseBackupDestination, .chooseDiscoveryParent, .chooseEarlierBackups:
             if let body = message.body as? [String: Any], let id = body["request_id"] as? String {
                 chooseSources(multiple: action == .chooseRepoFolders, requestID: id,
                               sender: message.webView, purpose: action)
@@ -627,6 +631,9 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         case .chooseDiscoveryParent:
             panel.title = "Choose a parent folder to scan for Git repos"
             panel.message = "Review discovered repos before adding them. Nothing is enabled automatically."
+        case .chooseEarlierBackups:
+            panel.title = "Choose the folder with your backups"
+            panel.message = "Choose the folder with your backups."
         default:
             panel.title = multiple ? "Choose individual repo folders" : "Choose a repo-home folder"
             panel.message = multiple ? "Each selected folder is one repo. You can add more in setup." : "Immediate subfolders of this folder will be monitored as repos."
@@ -655,7 +662,7 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func finderNotice(_ message: String) {
         guard let data = try? JSONSerialization.data(withJSONObject: [message]),
               let json = String(data: data, encoding: .utf8) else { return }
-        popoverWebView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('repoHubFinderError',{detail: " + json + "[0]}))")
+        (setupWebView ?? popoverWebView).evaluateJavaScript("window.dispatchEvent(new CustomEvent('repoHubFinderError',{detail: " + json + "[0]}))")
     }
 
     func openRepository(_ id: String) {

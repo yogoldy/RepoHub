@@ -19,7 +19,9 @@ RepoHub has no Dock icon. Look for its icon in the right side of the menu bar. C
 
 ## First-run setup
 
-A five-step setup opens in the panel the first time. Nothing is backed up until you finish it.
+The first time, the panel asks what you want to do. **Get my folders back** is for a Mac that replaces another one: see [a new Mac](#get-your-folders-back-on-a-new-mac). An update never asks this.
+
+**Set up backups** opens a five-step setup. Nothing is backed up until you finish it.
 
 1. **What would you like to back up?** Choose Repo-home folder or Individual folders. Individual folders also offers Git discovery.
    - **Repo-home folder:** RepoHub watches **every visible folder directly inside it** (for example everything in `~/Developer`), including folders that aren't Git repos. Repo-home skips hidden folders and symlinked children. In Individual folders, you can select a hidden folder or monitor a linked folder’s resolved target, and note that switching modes stops automatic discovery of new folders. Pick this mode if all your projects live in one place.
@@ -27,7 +29,7 @@ A five-step setup opens in the panel the first time. Nothing is backed up until 
    - **Find Git repos:** scan a folder using installed Git, then tick the eligible repositories. Discovery shows skipped areas and disables repos whose Git storage is outside the folder.
 
    You review the exact list before anything is saved.
-2. **Where should backups go?** Choose one folder in iCloud Drive (for example a folder called `Repository Backups`). RepoHub keeps a subfolder per repo inside it and checks that the folder really is in iCloud Drive and that it can write to it.
+2. **Where should backups go?** Choose one folder in iCloud Drive (for example a folder called `Repository Backups`). RepoHub keeps a subfolder per repo inside it and checks that the folder really is in iCloud Drive and that it can write to it. A folder that already holds another Mac's backups is refused, so that nothing there is written over.
 3. **Check folder access.** macOS protects some folders (Desktop, Documents, Downloads and external drives). RepoHub reads each folder you chose to find out whether it is allowed, and reports the first access or layout error it encounters. An access error can have several causes. See [permissions](#permissions).
 4. **Choose your backup schedule.** Separate choices for when your Mac is on battery and when it's plugged in: every 15 minutes up to every 4 hours, with an independent option to back up after edits settle. Turn both triggers off for manual-only operation. The defaults are hourly on both and no after-edit backups.
 5. **Ready to finish?** Review everything, then **Finish and back up now**.
@@ -108,6 +110,18 @@ RepoHub downloads the archive if it is only in iCloud, checks its checksum, chec
 - **Left-out files.** If the backup left out rebuildable files, the result names the command that brings them back, such as `npm install`. RepoHub doesn't run it.
 - **Included linked folders, linked checkouts and removed items** are separate backups with their own **Restore** button. Read the note about linked checkouts in step 4 below.
 - **Not stored in any backup:** the files' owner, Finder tags and other extended attributes, access control lists, and Finder's locked flag.
+
+### Get your folders back on a new Mac
+
+Install RepoHub, sign in to the same iCloud account, and choose **Get my folders back** when the panel opens for the first time.
+
+1. **Where are your backups?** RepoHub looks for backup folders in iCloud Drive. You can also link the Google account with your [encrypted copies](DRIVE_COPIES.md), or choose a folder on another disk.
+2. **Which folders do you want back?** Press **Restore** beside one folder, or **Restore all**. Folders that the old Mac no longer backed up are listed apart, and **Restore all** leaves them out.
+3. When everything is back, press **Set up backups**, and choose another backup folder for this Mac.
+
+Each folder goes into `Repo Hub Restores` in your home folder under its own name, after the same checks as any other restore. The old backups and their list are only read. The names of Google Drive copies are encrypted, so a copy shows its date until it is restored. RepoHub asks for your recovery code once.
+
+The question returns every time RepoHub opens until setup is finished. After that, use **Settings → Restore a folder**.
 
 ### Practice restores
 

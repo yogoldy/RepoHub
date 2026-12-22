@@ -6,10 +6,17 @@
   <title>Welcome to RepoHub</title>
   <link rel="stylesheet" href="/menu.css">
   <link rel="stylesheet" href="/setup.css">
+  <script src="/welcome.js" defer></script>
   <script src="/setup.js" defer></script>
 </head>
 <body>
-<main class="setup-shell">
+<main id="welcome" class="welcome" hidden>
+  <h1 id="welcome-title" tabindex="-1"></h1>
+  <p id="welcome-error" role="alert"></p>
+  <div id="welcome-list" class="list-rows"></div>
+  <div class="welcome-actions"><button id="welcome-back" type="button">Back</button><button id="welcome-main" type="button" class="primary" hidden></button></div>
+</main>
+<main id="setup-form" class="setup-shell" hidden>
   <header><div><p class="eyebrow">YOUR REPOS, BACKED UP</p><h1>Welcome to RepoHub</h1></div><button id="help" type="button">Help</button></header>
   <p id="existing-note" hidden>Your current backups keep working until you apply changes here.</p>
   <nav aria-label="Setup progress"><ol id="steps"><li>Sources</li><li>Destination</li><li>Access</li><li>Schedule</li><li>Review</li></ol></nav>

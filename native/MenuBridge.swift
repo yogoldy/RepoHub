@@ -1,14 +1,23 @@
 import Foundation
 
 enum MenuAction: String {
-    case requestNotifications, notificationSettings, privacySettings, loginSettings, openBackups, openRepo, showRestored, toggleNotifications, connectGitHub, chooseRepoHome, chooseRepoFolders, chooseBackupDestination, chooseDiscoveryParent, openSetup, closeSetup, checkForUpdates, getMenuAppearance, saveMenuAppearance, getUpdateChannel, saveUpdateChannel, drive, quit
+    case requestNotifications, notificationSettings, privacySettings, loginSettings, openBackups, openRepo, showRestored, toggleNotifications, connectGitHub, chooseRepoHome, chooseRepoFolders, chooseBackupDestination, chooseDiscoveryParent, chooseEarlierBackups, openSetup, closeSetup, checkForUpdates, getMenuAppearance, saveMenuAppearance, getUpdateChannel, saveUpdateChannel, drive, quit
 }
 
 /// What the panel may ask about Google Drive copies. It names things by ID; the app looks up everything else.
 enum DriveCommand: Equatable {
-    case show, link, makeCode, tryAgain, cancel, startOver, showRestored
+    case show, link, makeCode, tryAgain, cancel, startOver
     case reconnect(account: String), unlink(account: String), find(account: String)
     case choose(repo: String, account: String?), restore(account: String, file: String), delete(copy: String)
+    case restoreAll(account: String), showRestored(file: String?)
+
+    /// Before this Mac is set up, a person can only link an account and get folders back from it.
+    var allowedInSetup: Bool {
+        switch self {
+        case .show, .link, .cancel, .reconnect, .find, .restore, .restoreAll, .showRestored: return true
+        default: return false
+        }
+    }
 
     static func parse(_ payload: [String: Any]) -> DriveCommand? {
         guard payload["action"] as? String == "drive", let command = payload["command"] as? String else { return nil }
@@ -26,7 +35,9 @@ enum DriveCommand: Equatable {
         case ("try_again", []): return .tryAgain
         case ("cancel", []): return .cancel
         case ("start_over", []): return .startOver
-        case ("show_restored", []): return .showRestored
+        case ("show_restored", []): return .showRestored(file: nil)
+        case ("show_restored", ["file_id"]): return .showRestored(file: fields["file_id"]!)
+        case ("restore_all", ["account"]): return .restoreAll(account: fields["account"]!)
         case ("reconnect", ["account"]): return .reconnect(account: fields["account"]!)
         case ("unlink", ["account"]): return .unlink(account: fields["account"]!)
         case ("find", ["account"]): return .find(account: fields["account"]!)
@@ -61,17 +72,18 @@ enum MenuBridge {
               let action = MenuAction(rawValue: raw) else { return nil }
         if expectedPage == "/setup.html" {
             let permitted: Set<MenuAction> = [.chooseRepoHome, .chooseRepoFolders, .chooseBackupDestination,
-                .chooseDiscoveryParent, .privacySettings, .notificationSettings, .requestNotifications,
-                .loginSettings, .closeSetup, .quit]
+                .chooseDiscoveryParent, .chooseEarlierBackups, .privacySettings, .notificationSettings, .requestNotifications,
+                .loginSettings, .closeSetup, .showRestored, .drive, .quit]
             guard permitted.contains(action) else { return nil }
-        }
+        } else if action == .chooseEarlierBackups { return nil }
         if action == .openRepo {
             guard Set(payload.keys) == ["action", "repo_id"], let id = payload["repo_id"] as? String,
                   id.range(of: "^[a-zA-Z0-9_-]{1,128}$", options: .regularExpression) != nil else { return nil }
         } else if action == .showRestored {
             guard Set(payload.keys) == ["action", "restore_id"], let id = payload["restore_id"] as? String,
                   id.range(of: "^[a-f0-9]{24}$", options: .regularExpression) != nil else { return nil }
-        } else if [.chooseRepoHome, .chooseRepoFolders, .chooseBackupDestination, .chooseDiscoveryParent].contains(action) {
+        } else if [.chooseRepoHome, .chooseRepoFolders, .chooseBackupDestination, .chooseDiscoveryParent,
+                   .chooseEarlierBackups].contains(action) {
             guard Set(payload.keys) == ["action", "request_id"], let id = payload["request_id"] as? String,
                   id.range(of: "^[a-f0-9]{24}$", options: .regularExpression) != nil else { return nil }
         } else if action == .getUpdateChannel || action == .saveUpdateChannel {
@@ -96,7 +108,8 @@ enum MenuBridge {
                       MenuBarCountMode(rawValue: revision) != nil else { return nil }
             }
         } else if action == .drive {
-            guard DriveCommand.parse(payload) != nil else { return nil }
+            guard let command = DriveCommand.parse(payload),
+                  expectedPage != "/setup.html" || command.allowedInSetup else { return nil }
         } else if payload.count != 1 { return nil }
         return action
     }
@@ -135,8 +148,9 @@ enum MenuBridge {
 
     /// The folder of the restore that the helper itself reports as finished. The page only names its ID.
     static func restoredFolderURL(id: String, status: [String: Any]) -> URL? {
-        guard let restore = (status["restore"] as? [String: Any])?["current"] as? [String: Any],
-              restore["id"] as? String == id, restore["state"] as? String == "done",
+        guard let report = status["restore"] as? [String: Any],
+              let restore = ([report["current"] as? [String: Any]].compactMap { $0 } + (report["restored"] as? [[String: Any]] ?? []))
+                .first(where: { $0["id"] as? String == id }), restore["state"] as? String == "done",
               let path = restore["path"] as? String, path.hasPrefix("/"), !path.contains("\0") else { return nil }
         let item = URL(fileURLWithPath: path)
         guard let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),

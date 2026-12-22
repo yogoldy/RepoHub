@@ -47,6 +47,7 @@ import rebuildable
 from outside_items import OutsideChoices
 from safe_git import run_git
 from saved_files import atomic_json
+from earlier_backups import EarlierBackups
 from restore_service import RestoreService
 from setup_service import SetupService
 import source_tree
@@ -447,6 +448,23 @@ class HelperStopping(Exception):
     """Quit was requested before this folder's archive was started."""
 
 
+def listed_backups(index, paths, monitored):
+    """Everything in a list of backups that can be restored: each folder, and each separate part of it."""
+    found = []
+    for key, current in index.items():
+        parts = [("", current, "folder", paths.get(key), current.get("name") or Path(paths.get(key, key)).name)]
+        for group, kind in (("linked", "linked_folder"), ("checkouts", "checkout")):
+            parts += [(f"{group}/{name}", entry, kind, None, name) for name, entry in (current.get(group) or {}).items()]
+        parts += [(f"removed/{item}", entry, "kept_item", None, entry["name"])
+                  for item, entry in (current.get("removed") or {}).items()]
+        found += [{"repo_id": key, "part": part, "name": name, "kind": kind, "entry": entry, "original": original,
+                   "backup": entry["sha256"], "completed_at": entry.get("completed_at"),
+                   "archive_bytes": entry.get("archive_bytes"), "source_bytes": entry.get("source_bytes"),
+                   "left_out": entry.get("left_out") or [], "monitored": key in monitored}
+                  for part, entry, kind, original, name in parts if entry.get("sha256") and entry.get("archive")]
+    return found
+
+
 class Hub:
     def __init__(self, config, owns_staging=True, starting=None):
         config = dict(config)
@@ -551,10 +569,11 @@ class Hub:
         self.status = {"scanned_at": None, "repos": [], "removed": [],
                        "backup": {"running": False, **({"errors": failures} if failures else {})},
                        "repos_root": str(self.root) if self.root else None, "backup_root": str(self.backups)}
+        self.earlier = EarlierBackups(self.setup_cloud_root)
         self.restores = RestoreService(
             self.state_dir, atomic_json, self.restorable_backups, config.get("restore_root") or Path.home() / RESTORES_NAME,
             self.stopping, self.diagnostics.emit, owns_work=owns_staging,
-            returned=self.registry.folder_restored, tested=self.practice_result)
+            returned=self.registry.folder_restored, tested=self.practice_result, elsewhere=self.earlier_backups)
         self.scan(deep=False)
         self.starting = None
 
@@ -941,19 +960,37 @@ class Hub:
             index = json.loads(json.dumps({key: value for key, value in self.index.items() if key != "repohub-data"}))
             paths = {row["id"]: row["path"] for row in self.registry.value["workspaces"]}
             monitored = {row["id"] for row in self.registry.value["workspaces"] if row["active"]}
-        found = []
-        for key, current in index.items():
-            parts = [("", current, "folder", paths.get(key), current.get("name") or Path(paths.get(key, key)).name)]
-            for group, kind in (("linked", "linked_folder"), ("checkouts", "checkout")):
-                parts += [(f"{group}/{name}", entry, kind, None, name) for name, entry in (current.get(group) or {}).items()]
-            parts += [(f"removed/{item}", entry, "kept_item", None, entry["name"])
-                      for item, entry in (current.get("removed") or {}).items()]
-            found += [{"repo_id": key, "part": part, "name": name, "kind": kind, "entry": entry, "original": original,
-                       "backup": entry["sha256"], "completed_at": entry.get("completed_at"),
-                       "archive_bytes": entry.get("archive_bytes"), "source_bytes": entry.get("source_bytes"),
-                       "left_out": entry.get("left_out") or [], "monitored": key in monitored}
-                      for part, entry, kind, original, name in parts if entry.get("sha256") and entry.get("archive")]
-        return found
+        return listed_backups(index, paths, monitored)
+
+    def earlier_backups(self):
+        """The backups in the folder that a person opened before setting up this Mac."""
+        index, active = self.earlier.records()
+        return [] if self.configured else listed_backups(index, {}, active)
+
+    def earlier_status(self):
+        if self.configured:
+            raise FileExistsError("This Mac is already set up.")
+        rows = [{**{name: item[name] for name in ("repo_id", "part", "name", "backup", "completed_at", "archive_bytes", "kind")},
+                 "active": item["monitored"] and item["kind"] != "kept_item", "restore": self.restores.outcome(item)}
+                for item in self.earlier_backups()]
+        rows.sort(key=lambda item: (item["name"].casefold(), item["repo_id"], item["part"]))
+        for row in rows:
+            if row["restore"]:
+                row["restore"].pop("path", None)
+        return {**self.earlier.status(), "backups": rows}
+
+    def earlier_action(self, action, payload):
+        if self.configured:
+            raise FileExistsError("This Mac is already set up.")
+        if action == "restore":
+            self.restores.start_many(payload)
+        elif action == "open" and set(payload) == {"path"}:
+            self.earlier.open(payload["path"])
+        elif action in ("look", "stop") and not payload:
+            self.earlier.look() if action == "look" else self.restores.stop_many()
+        else:
+            raise ValueError("Invalid request")
+        return self.earlier_status()
 
     def practice_result(self, key, part, backup, reason):
         """Let the next check and backup know what a practice restore found. reason is None when it passed.
@@ -2161,6 +2198,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(self.hub.readiness_status())
             if path == "/api/workspaces":
                 return self.send(self.hub.workspace_status())
+            if path == "/api/earlier":
+                return self.send(self.hub.earlier_status())
             if path == '/api/setup':
                 return self.send(self.hub.setup.status())
             if path == '/api/setup/operation':
@@ -2194,7 +2233,7 @@ class Handler(BaseHTTPRequestHandler):
                       "/outside-items.js": "outside-items.js",
                       "/restore.js": "restore.js", "/rebuildable.js": "rebuildable.js",
                       "/drive-copies.js": "drive-copies.js",
-                      "/setup.html": "setup.html", "/setup.js": "setup.js", "/setup.css": "setup.css",
+                      "/setup.html": "setup.html", "/setup.js": "setup.js", "/welcome.js": "welcome.js", "/setup.css": "setup.css",
                       "/report.css": "report.css", "/report-preview.js": "report-preview.js", "/repo-status.js": "repo-status.js", "/diagnostics-client.js": "diagnostics-client.js"}
             if path not in routes:
                 return self.send({"error": "Not found"}, 404)
@@ -2276,6 +2315,11 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     return self.send(self.hub.restores.start(payload) if path.endswith("/start")
                                      else self.hub.restores.cancel(payload), 202)
+                except FileExistsError as e:
+                    return self.send({"error": str(e)}, 409)
+            if path in {"/api/earlier/look", "/api/earlier/open", "/api/earlier/restore", "/api/earlier/stop"}:
+                try:
+                    return self.send(self.hub.earlier_action(path.rsplit("/", 1)[1], payload), 202)
                 except FileExistsError as e:
                     return self.send({"error": str(e)}, 409)
             if path == "/api/skipping":

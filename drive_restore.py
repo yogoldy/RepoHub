@@ -5,6 +5,7 @@ comparison and the move into a new folder are those of restore_engine.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import tarfile
 import time
@@ -51,15 +52,16 @@ class DriveRestore:
             low, high = STAGES[stage]
             self.report(event="progress", stage=stage, percent=round(low + (high - low) * share))
 
-    def run(self, client, file_id, record=None):
+    def run(self, client, file_id, record=None, own_name=False):
+        """own_name: keep the folder's own name when nothing has it yet, for a Mac that is being set up."""
         try:
-            return self.restore(client, file_id, record)
+            return self.restore(client, file_id, record, own_name)
         except DriveError as error:
             raise RestoreFailed("The copy could not be downloaded from Google Drive.", error.reason) from error
         except OSError as error:
             raise RestoreFailed("macOS couldn\u2019t read or write a file: " + (error.strerror or "unknown error"), "io_error") from error
 
-    def restore(self, client, file_id, record):
+    def restore(self, client, file_id, record, own_name):
         found = client.look(file_id)
         if found is None:
             raise RestoreFailed("This copy is no longer in Google Drive.", "copy_missing")
@@ -84,7 +86,7 @@ class DriveRestore:
             if self.destination.is_symlink() or not self.destination.is_dir():
                 raise RestoreFailed("The folder for restored files can\u2019t be used.", "io_error")
             when = timestamp(entry["completed_at"]) or timestamp(found.get("createdTime")) or time.time()
-            final = free_name(self.destination, name, when)
+            final = name if own_name and not os.path.lexists(self.destination / name) else free_name(self.destination, name, when)
 
             def check():
                 try:

@@ -39,14 +39,18 @@ def timestamp(value):
 class RestoreService:
     """Runs one restore at a time. backups() lists what can be restored, freshly from the index."""
     def __init__(self, state_dir, writer, backups, destination, stopping, emit=lambda *a, **k: None, owns_work=True,
-                 returned=lambda key, path: None, tested=lambda key, part, backup, reason: None):
+                 returned=lambda key, path: None, tested=lambda key, part, backup, reason: None,
+                 elsewhere=lambda: []):
         self.state_dir, self.writer, self.backups = Path(state_dir), writer, backups
         self.destination, self.stopping, self.emit = Path(destination), stopping, emit
         self.returned = returned  # Told when a deleted folder is back at its original location.
+        self.elsewhere = elsewhere  # Another Mac's backups, only for start_many().
         self.tested = tested  # Told what a practice restore found out about a backup.
         self.lock, self.cancelled = threading.Lock(), threading.Event()
         self.current = None  # The latest restore, shown until the next one or a restart.
         self.finished = None  # Its folder, for "Show in Finder".
+        self.waiting = []  # What start_many() restores next.
+        self.outcomes = {}  # How each of those restores ended.
         self.folders = WorkFolders(self.state_dir / "restore-work.json", writer)
         self.practice = PracticeRestore(self)
         if owns_work and self.folders.noted():
@@ -73,18 +77,58 @@ class RestoreService:
         if payload["place"] == "original" and not (original and original_is_free(original)):
             raise FileExistsError("Something is at the original location. Restore into a new folder instead.")
         with self.lock:
-            if self.current and self.current["state"] == "running" or self.practice.active and not self.practice.stop():
-                raise FileExistsError("A restore is running. Try again after it finishes.")
-            self.cancelled = threading.Event()
-            self.finished = None
-            self.current = {"id": secrets.token_hex(12), "state": "running", "stage": "checking", "percent": 0,
-                            "repo_id": chosen["repo_id"], "part": chosen["part"], "name": chosen["name"],
-                            "place": payload["place"], "started_at": utc()}
-            started = dict(self.current)
-        threading.Thread(target=self.work, args=(chosen, original, self.cancelled), daemon=True).start()
-        return started
+            self.require_idle()
+            return self.begin(chosen, original)
 
-    def work(self, chosen, original, cancelled):
+    def start_many(self, payload):
+        """Restore another Mac's backups one after another, each into a new folder with its own name."""
+        items = payload.get("items")
+        if (set(payload) != {"items"} or not isinstance(items, list) or not items
+                or not all(isinstance(item, dict) and set(item) == {"repo_id", "part", "backup"}
+                           and all(isinstance(value, str) for value in item.values()) for item in items)):
+            raise ValueError("Invalid restore request")
+        known = {backup_id(item): item for item in self.elsewhere()}
+        chosen = [known.get(backup_id(item)) for item in items]
+        if None in chosen or len({backup_id(item) for item in chosen}) != len(chosen):
+            raise FileExistsError("These backups changed. Open the folder again.")
+        with self.lock:
+            self.require_idle()
+            self.waiting = chosen[1:]
+            for item in chosen:
+                self.outcomes.pop(backup_id(item), None)
+            return self.begin(chosen[0], None, plain=True)
+
+    def require_idle(self):
+        if self.current and self.current["state"] == "running" or self.practice.active and not self.practice.stop():
+            raise FileExistsError("A restore is running. Try again after it finishes.")
+
+    def begin(self, chosen, original, plain=False):
+        """With the lock held, start one restore."""
+        self.cancelled = threading.Event()
+        self.finished = None
+        self.current = {"id": secrets.token_hex(12), "state": "running", "stage": "checking", "percent": 0,
+                        "repo_id": chosen["repo_id"], "part": chosen["part"], "name": chosen["name"],
+                        "place": "original" if original else "new", "started_at": utc()}
+        threading.Thread(target=self.work, args=(chosen, original, self.cancelled, plain), daemon=True).start()
+        return dict(self.current)
+
+    def stop_many(self):
+        with self.lock:
+            self.waiting = []
+            self.cancelled.set()
+
+    def outcome(self, item):
+        """What to show beside one of another Mac's backups, or None when nothing has happened to it."""
+        with self.lock:
+            current = self.current or {}
+            if current.get("state") == "running" and (current["repo_id"], current["part"]) == (item["repo_id"], item["part"]):
+                return dict(current)
+            if any(backup_id(other) == backup_id(item) for other in self.waiting):
+                return {"state": "waiting"}
+            ended = self.outcomes.get(backup_id(item))
+            return dict(ended) if ended else None
+
+    def work(self, chosen, original, cancelled, plain=False):
         started = time.monotonic()
         outcome = {}
         try:
@@ -96,7 +140,9 @@ class RestoreService:
                 if self.destination.is_symlink() or not self.destination.is_dir():
                     raise RestoreFailed("The folder for restored files can\u2019t be used.", "io_error")
                 parent = self.destination
-                name = free_name(parent, chosen["name"], timestamp(chosen["completed_at"]) or time.time())
+                name = chosen["name"]
+                if not plain or os.path.lexists(parent / name):
+                    name = free_name(parent, name, timestamp(chosen["completed_at"]) or time.time())
             result = Restore(chosen["entry"], self.folders, lambda: self.check(cancelled), self.progress).run(parent, name)
             self.finished = parent / name
             outcome = {"state": "done", "folder": name, "inside": parent.name, "left_out": chosen["left_out"],
@@ -116,6 +162,14 @@ class RestoreService:
         with self.lock:
             self.current = {**self.current, **outcome, "percent": 100 if outcome["state"] == "done" else None,
                             "finished_at": utc()}
+            if plain and outcome["state"] != "cancelled":
+                self.outcomes[backup_id(chosen)] = dict(self.current)
+                if outcome["state"] == "done":
+                    self.outcomes[backup_id(chosen)]["path"] = str(self.finished)
+            if self.waiting and outcome["state"] != "cancelled":
+                self.begin(self.waiting.pop(0), None, plain=True)
+            else:
+                self.waiting = []
         self.emit("restore_finished", result=outcome["state"], reason=outcome.get("reason") or "requested",
                   mode="original" if original else "new_folder", files=outcome.get("files"), bytes=outcome.get("bytes"),
                   error_type=outcome.get("error_type"), duration_ms=(time.monotonic() - started) * 1000)
@@ -140,14 +194,20 @@ class RestoreService:
     def status(self):
         with self.lock:
             current = dict(self.current) if self.current else None
+            restored = [{"id": item["id"], "state": "done", "path": item["path"]}
+                        for item in self.outcomes.values() if item["state"] == "done"]
         if current and current["state"] == "done" and self.finished:
             current["path"] = str(self.finished)  # The app itself shows it in Finder; it never comes back in a request.
-        return {"current": current, "practice": self.practice.status()}
+        return {"current": current, "restored": restored, "practice": self.practice.status()}
 
 
 def original_is_free(path):
     path = Path(path)
     return not os.path.lexists(path) and path.parent.is_dir() and path.parent.resolve() == path.parent
+
+
+def backup_id(item):
+    return item["repo_id"], item["part"], item["backup"]
 
 
 def turn_id(item):

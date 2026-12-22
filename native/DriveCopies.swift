@@ -61,6 +61,8 @@ struct DriveSettings: Codable, Equatable {
     private var others: [String: [[String: Any]]] = [:]
     private var activity: [String: Any]?
     private(set) var restored: [String: Any]?
+    private(set) var results: [String: [String: Any]] = [:]  // By file, how each restore ended since the app opened.
+    private var stopped = false  // Cancel also ends what would come after the current folder.
     private var lastRun = Date.distantPast
     private var network: NWPathMonitor?
     private(set) var networkAllows = false
@@ -113,9 +115,10 @@ struct DriveSettings: Codable, Equatable {
             },
             "choices": settings.folders, "folders": status["folders"] ?? [String: Any](),
             "copies": savedCopies, "key_id": settings.key_id ?? "", "others": others,
-            "waiting_for_network": network != nil && !networkAllows]
+            "busy": busy, "waiting_for_network": network != nil && !networkAllows]
         if let activity = activity { value["activity"] = activity }
         if let restored = restored { value["restored"] = restored.filter { $0.key != "path" } }
+        value["results"] = results.mapValues { $0.filter { $0.key != "path" } }
         return value
     }
 
@@ -176,7 +179,7 @@ struct DriveSettings: Codable, Equatable {
         self.worker = worker
         workerIsRoutine = routine
         worker.progress = { [weak self] in
-            self?.activity = $0.merging(["job": job["job"] ?? ""]) { old, _ in old }
+            self?.activity = $0.merging(job.filter { ["job", "file_id"].contains($0.key) }) { old, _ in old }
             self?.changed()
         }
         worker.answer = { [weak self] question in
@@ -240,10 +243,11 @@ struct DriveSettings: Codable, Equatable {
     }
 
     /// Link an account, or sign in again to `expected`. Another account than the expected one is never saved.
-    func link(expected: String? = nil) async {
+    /// `toRestore`: the person wants folders back, so there is no extra copy to explain.
+    func link(expected: String? = nil, toRestore: Bool = false) async {
         await act {
             if let expected = expected, settings.accounts[expected] == nil { return }
-            guard !recordsUnreadable, !settings.accounts.isEmpty || person?.explainFirstUse() == true else { return }
+            guard !recordsUnreadable, toRestore || !settings.accounts.isEmpty || person?.explainFirstUse() == true else { return }
             activity = ["job": "link"]
             changed()
             let session = GoogleSignIn(accounts: setup.google, openBrowser: setup.openBrowser)
@@ -428,32 +432,53 @@ struct DriveSettings: Codable, Equatable {
         }
     }
 
-    func restore(account: String, file: String) async {
+    /// Restore these copies one after another, or with nil every copy that isn't back yet. The code is asked for once.
+    /// On a new Mac each folder gets its own name back and the page shows how each one ended.
+    func restore(account: String, files: [String]?, newMac: Bool = false) async {
         await act {
             guard let person = person, settings.accounts[account] != nil else { return }
-            let candidates = savedCopies.filter { $0["account"] as? String == account } + (others[account] ?? [])
-            guard let copy = candidates.first(where: { $0["file_id"] as? String == file }) else { return }
+            let all = savedCopies.filter { $0["account"] as? String == account } + (others[account] ?? [])
+            let copies = all.filter {
+                guard let file = $0["file_id"] as? String else { return false }
+                return files?.contains(file) ?? (results[file]?["result"] as? String != "restored")
+            }
+            guard !copies.isEmpty else { return }
             var problem: String?
-            var opening: String?
+            var opening: (code: String, key: String)?
+            func opens(_ copy: [String: Any], _ key: String) -> Bool { copy["key_id"] as? String == nil || copy["key_id"] as? String == key }
             while opening == nil {
                 guard let typed = person.askForCode(problem: problem) else { return }
                 if let code = RecoveryCode.cleaned(typed), let recipient = setup.code.recipient(of: code) {
-                    let needed = copy["key_id"] as? String
-                    if needed == nil || needed == RecoveryCode.fingerprint(of: recipient) { opening = code }
-                    problem = "This code belongs to other copies. This copy needs the code from when it was made."
+                    let key = RecoveryCode.fingerprint(of: recipient)
+                    if copies.contains(where: { opens($0, key) }) { opening = (code, key) }
+                    problem = copies.count == 1 ? "This code belongs to other copies. This copy needs the code from when it was made."
+                        : "This code opens none of these copies."
                 } else {
                     problem = "This is not a recovery code."
                 }
             }
-            restored = nil
+            stopped = false
             leftoversChecked = false
-            activity = ["job": "restore", "stage": "downloading_copy", "percent": 0]
-            changed()
-            let outcome = await perform(["job": "restore", "account": account, "file_id": file], code: opening)
-            if outcome["result"] as? String == "restored" {
-                restored = outcome
-            } else if outcome["result"] as? String != "cancelled" {
-                person.notice("The folder was not restored.", Self.words(for: outcome))
+            for copy in copies {
+                let file = copy["file_id"] as! String
+                guard opens(copy, opening!.key) else {
+                    results[file] = ["result": "failed", "message": "Needs an earlier recovery code"]
+                    continue
+                }
+                restored = nil
+                results[file] = nil
+                activity = ["job": "restore", "file_id": file, "stage": "downloading_copy", "percent": 0]
+                changed()
+                let outcome = await perform(["job": "restore", "account": account, "file_id": file, "own_name": newMac], code: opening!.code)
+                if outcome["result"] as? String == "restored" {
+                    restored = outcome
+                    results[file] = outcome
+                } else if outcome["result"] as? String != "cancelled" {
+                    if newMac { results[file] = ["result": "failed", "message": Self.words(for: outcome)] } else {
+                        person.notice("The folder was not restored.", Self.words(for: outcome))
+                    }
+                }
+                if stopped { return }
             }
         }
     }
@@ -465,6 +490,7 @@ struct DriveSettings: Codable, Equatable {
 
     func cancel() {
         signIn?.cancel()
+        stopped = true
         if !workerIsRoutine { worker?.stop() }
     }
 

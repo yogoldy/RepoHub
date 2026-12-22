@@ -38,7 +38,7 @@ After you replace a code, copies made earlier still need the old one. The list m
 
 Open **Settings → Google Drive copies**, press **Show** beside **Copies in Google Drive**, then **Restore**, and paste your recovery code. The folder goes into a new folder in `~/Repo Hub Restores`, after every file is compared. Nothing that exists is changed.
 
-On a new Mac, link the same account and press **Find copies**.
+On a new Mac, choose **Get my folders back** when Repo Hub opens for the first time, and link the same account. The code is asked for once, for one folder or for all of them. On a Mac that is already set up, link the account and press **Find copies**.
 
 ### Restore by hand, without Repo Hub
 

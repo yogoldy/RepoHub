@@ -12,6 +12,7 @@ from access_checks import access_failure, probe_source
 from backup_layout import BackupLayout, LayoutTransaction, readable_paths, folded
 from backup_policy import validate_settings
 from destination_policy import inspect_destination, require_destination
+from earlier_backups import holds_other_backups
 from workspace_registry import WorkspaceRegistry, source_identity
 
 
@@ -43,7 +44,10 @@ class SetupService:
         source = ({'mode': 'home', 'home': current['source']['home']}
                   if current['source']['mode'] == 'home' else
                   {'mode': 'manual', 'paths': [row['path'] for row in current['workspaces'] if row['active']]})
-        return {'configured': hub.configured, 'reviewed': hub.setup_record.get('reviewed', False),
+        return {'configured': hub.configured,
+                # An update keeps the settings, so only a Mac that was never set up is new.
+                'new_install': not hub.configured and not hub.setup_recovery_required,
+                'reviewed': hub.setup_record.get('reviewed', False),
                 'source': source, 'destination': str(hub.backups) if hub.configured else '',
                 'workspaces': [row for row in current['workspaces'] if row['active']],
                 'settings': copy.deepcopy(hub.settings), 'revision': self.revision(),
@@ -83,6 +87,9 @@ class SetupService:
                                           hub.state_dir, cloud_root=hub.setup_cloud_root,
                                           expected=expected['destination']['identity'] if expected else None,
                                           required_bytes=required)
+        root = Path(destination['path'])
+        if not (hub.configured and root == hub.backups) and holds_other_backups(root, hub.index):
+            raise ValueError('This folder already holds other backups. Choose or create another folder for this Mac.')
         names = readable_paths(configuration['workspaces'])
         owned = {hub.layout.directory(key) for key, value in hub.index.items()
                  if hub.layout.contains(key, value['archive'])}

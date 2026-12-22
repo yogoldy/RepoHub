@@ -98,6 +98,15 @@ class DriveRestoreTests(WorkerCase):
         self.assertEqual((result["name"], result["left_out"][0]["path"]), ("Example", "node_modules"))
         self.assertEqual((Path(result["path"]) / "notes.txt").read_text(), "first")
 
+    def test_a_new_mac_gets_the_own_name_only_when_nothing_has_it(self):
+        file_id = self.copy()
+        job = {"job": "restore", "account": "1001", "file_id": file_id, "own_name": True}
+        self.assertEqual(self.do(job)["folder"], "Example")
+        (self.restores / "Example/notes.txt").write_text("changed since")
+        self.codes = [self.code]
+        self.assertRegex(self.do(job)["folder"], r"^Example from ")
+        self.assertEqual((self.restores / "Example/notes.txt").read_text(), "changed since")
+
     def test_every_page_of_copies_is_listed(self):
         for number in range(5):
             self.google.store(self.personal, {"id": f"other{number}", "appProperties": {"repohub": "copy"}}, b"x")

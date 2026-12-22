@@ -12,7 +12,7 @@ DEV_CHECKS = (
     'test_selected_actions.py', 'test_rescan.py',
     'test_policy_health.py', 'test_workspace_registry.py',
     'test_helper_conflict.py',
-    'test_drive_copies.py', 'test_drive_restore.py',
+    'test_drive_copies.py', 'test_drive_restore.py', 'test_new_mac.py',
 )
 ACCEPTANCE_CASES = {'permissions', 'configuration', 'install_update', 'backup', 'channels'}
 

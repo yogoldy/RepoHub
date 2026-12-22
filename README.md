@@ -29,13 +29,15 @@ The backup copier reads your source folders. Git status checks can also run filt
 
 1. Download the latest `RepoHub-<version>-arm64.zip` from the [Releases page](https://github.com/yogoldy/RepoHub/releases/latest) and unzip it.
 2. Drag **Repo Hub.app** into your **Applications** folder and open it.
-3. Follow the five-step setup that appears in the menu-bar panel: choose what to back up, choose where backups go, check access, choose a schedule, review.
+3. In the menu-bar panel, choose **Set up backups** and follow the five steps: choose what to back up, choose where backups go, check access, choose a schedule, review.
 
 The full walkthrough, including the permissions macOS will ask for, is in the [getting started guide](docs/GETTING_STARTED.md). If something looks wrong, see [troubleshooting](docs/TROUBLESHOOTING.md).
 
 ## Restoring a backup
 
 Open **Settings → Restore a folder** and press **Restore**. RepoHub downloads the backup if needed, checks it, unpacks it into a new folder, compares every file and offers to show it in Finder. It never writes over a folder that exists. About once a month it also restores one backup by itself as a test, and deletes that copy again.
+
+On a new Mac, choose **Get my folders back** when RepoHub opens for the first time. It finds your backups in iCloud Drive, in a linked Google account or in a folder you choose, and restores one folder or all of them.
 
 Backups are ordinary archives, so you can also restore without RepoHub: download the archive from iCloud, check its checksum against RepoHub's record, and extract it into a **new, empty folder**. The [getting started guide](docs/GETTING_STARTED.md#restore-a-backup) has the exact steps.
 

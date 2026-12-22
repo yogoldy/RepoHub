@@ -30,7 +30,7 @@ import Foundation
             message[field] = "untrusted"
             precondition(MenuBridge.action(body: message, frameURL: url, isMainFrame: true) == nil)
         }
-        for action in ["chooseBackupDestination", "chooseDiscoveryParent", "chooseRepoFolders"] {
+        for action in ["chooseBackupDestination", "chooseDiscoveryParent", "chooseRepoFolders", "chooseEarlierBackups"] {
             let body = ["action": action, "request_id": String(repeating: "b", count: 24)]
             precondition(MenuBridge.action(body: body, frameURL: setup, isMainFrame: true) == nil)
             precondition(MenuBridge.action(body: body, frameURL: setup, isMainFrame: true,
@@ -73,7 +73,25 @@ import Foundation
                                    ["command": "make_code", "code": "AGE-SECRET-KEY-PQ-1"], ["command": "restore", "account": "1001", "file_id": "abc", "path": "x"]] {
             precondition(drive(bad) == nil, "\(bad)")
         }
-        precondition(drive(["command": "link"], page: setup, expected: "/setup.html") == nil)
+        // Before setup a person can link an account and get folders back, and nothing else.
+        let account = ["account": "1001"]
+        for (command, fields) in [("show", [:]), ("link", [:]), ("cancel", [:]), ("reconnect", account), ("find", account),
+                                  ("restore_all", account), ("restore", ["account": "1001", "file_id": "abc"]),
+                                  ("show_restored", ["file_id": "abc"])] as [(String, [String: String])] {
+            precondition(drive(fields.merging(["command": command]) { $1 }, page: setup, expected: "/setup.html") != nil, command)
+        }
+        for (command, fields) in [("make_code", [:]), ("start_over", [:]), ("try_again", [:]), ("unlink", account),
+                                  ("turn_on", ["repo_id": "a", "account": "1001"]), ("turn_off", ["repo_id": "a"]),
+                                  ("delete", ["copy_id": "a"])] as [(String, [String: String])] {
+            precondition(drive(fields.merging(["command": command]) { $1 }) != nil, command)
+            precondition(drive(fields.merging(["command": command]) { $1 }, page: setup, expected: "/setup.html") == nil, command)
+        }
+        precondition(MenuBridge.action(body: ["action": "chooseEarlierBackups", "request_id": String(repeating: "b", count: 24)],
+                                       frameURL: url, isMainFrame: true) == nil, "Only a new Mac opens another Mac's backups")
+        let several: [String: Any] = ["restore": ["current": ["id": "x", "state": "running"],
+                                                  "restored": [["id": restoreID, "state": "done", "path": folder]]]]
+        precondition(MenuBridge.restoredFolderURL(id: restoreID, status: several) != nil)
+        precondition(MenuBridge.restoredFolderURL(id: "x", status: several) == nil)
         precondition(MenuBridge.isReportIssueURL(URL(string:"https://github.com/yogoldy/RepoHub/issues/12")!))
         // The issues list the panel links to is allowed; look-alikes and other paths are not.
         precondition(MenuBridge.isReportIssueURL(URL(string:"https://github.com/yogoldy/RepoHub/issues")!))

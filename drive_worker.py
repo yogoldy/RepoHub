@@ -111,7 +111,7 @@ def perform(job, channel, api=GOOGLE_API, **options):
                 return channel.ask(need="open", encrypted=str(encrypted), plain=str(plain)).get("opened") is True
             restore = DriveRestore(folder, job["destination"], open_copy, channel.check, channel.say)
             record = recorded_copy(folder, job["account"], job["file_id"])
-            return {"result": "restored", **restore.run(client(job["account"]), job["file_id"], record)}
+            return {"result": "restored", **restore.run(client(job["account"]), job["file_id"], record, job.get("own_name") is True)}
         if kind == "start_over":
             state = folder / "state.json"
             if state.exists():

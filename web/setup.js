@@ -19,7 +19,7 @@
   if (typeof module === 'object' && module.exports) { module.exports = model; return; }
   const $ = id => document.getElementById(id);
   const native = !!root.webkit?.messageHandlers?.repoHub;
-  let draft, initial, step = 0, busy = false, receipt = null, receiptDraft = '', pending = null, discovery = null;
+  let draft, initial, step = 0, busy = false, receipt = null, receiptDraft = '', pending = null, discovery = null, offered = false;
   const chosen = new Set();
   function send(action, extra = {}) {
     if (native) root.webkit.messageHandlers.repoHub.postMessage({action, ...extra});
@@ -65,7 +65,7 @@
     $('destination').textContent = draft.destination || 'No destination selected';
     $('continue-current').hidden = !initial.configured;
     $('browser-note').hidden = native;
-    $('back').disabled = step === 0 || busy;
+    $('back').disabled = step === 0 && !initial.new_install || busy;
     $('next').textContent = step === 4 ? 'Finish setup' : 'Next';
     $('next').disabled = busy || !!pending || (step === 2 && !receipt);
     $('finish-backup').hidden = step !== 4;
@@ -124,6 +124,10 @@
     const value = event.detail;
     if (!pending || value?.request_id !== pending.id) return;
     const action = pending.action; pending = null;
+    if (action === 'chooseEarlierBackups') {
+      render();
+      return !value.cancelled && Array.isArray(value.paths) && typeof value.paths[0] === 'string' ? root.RepoHubWelcome.picked(value.paths) : undefined;
+    }
     if (value.cancelled) { $('feedback').textContent = 'Selection cancelled. Your saved configuration is unchanged.'; render(); return; }
     if (!Array.isArray(value.paths) || !value.paths.length || value.paths.some(path => typeof path !== 'string' || !path.startsWith('/'))) return render();
     receipt = null; $('error').textContent = '';
@@ -216,7 +220,7 @@
       $('reload').disabled = false;
     } catch (error) { failure(error); busy = false; render(); }
   }
-  $('back').onclick = () => show(step - 1);
+  $('back').onclick = () => step === 0 ? welcome() : show(step - 1);
   $('next').onclick = async () => {
     if (step === 4) return finish(false);
     if (step === 0 && !(draft.mode === 'home' ? draft.home : draft.paths.length)) return failure(new Error('Choose at least one source.'));
@@ -242,6 +246,12 @@
   $('privacy').onclick = () => send('privacySettings'); $('notifications').onclick = () => send('requestNotifications');
   $('login').onclick = () => send('loginSettings'); $('quit').onclick = () => send('quit'); $('done').onclick = () => send('closeSetup');
   $('help').onclick = () => $('help-dialog').showModal(); $('help-close').onclick = () => $('help-dialog').close();
+  /** Only a Mac that was never set up is asked whether to get folders back first. An update never is. */
+  function welcome() {
+    offered = true;
+    $('setup-form').hidden = true;
+    root.RepoHubWelcome.open({request, send, choose, leave: () => { $('setup-form').hidden = false; show(0); }});
+  }
   async function load() {
     try {
       initial = await request('/api/setup'); draft = createDraft(initial);
@@ -266,7 +276,9 @@
       $('discovery-warning-list').replaceChildren();
       $('existing-note').hidden = !initial.configured; scheduleFields(); render();
       if (initial.recovery_required) throw new Error('An interrupted setup save needs recovery. Restart RepoHub before continuing.');
+      if (initial.new_install && !offered) return welcome();
     } catch (error) { failure(error); $('next').disabled = true; }
+    $('setup-form').hidden = false;
   }
   // This explicit draft-only action must also work in the native welcome host,
   // which does not provide JavaScript confirm dialogs. It never applies changes.
