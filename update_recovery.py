@@ -15,6 +15,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 
@@ -86,9 +87,21 @@ def stop_owned(pid, allowed):
     return False
 
 
-def guard(record, timeout=120):
+def folders_checked(error, record):
+    """How many folders the new build has looked at while starting, or -1 if this isn't its answer."""
+    try:
+        reply = json.load(error)
+        if error.code != 503 or reply['application_release']['build'] != record['target_build']:
+            return -1
+        checked = reply['starting']['checked']
+        return checked if type(checked) is int else -1
+    except (OSError, ValueError, KeyError, TypeError):
+        return -1
+
+
+def guard(record, timeout=120, folder_timeout=900):
     app, rollback, state = validate_record(record)
-    deadline = time.monotonic() + timeout
+    deadline, furthest = time.monotonic() + timeout, -1
     url = 'http://127.0.0.1:' + str(record['port']) + '/api/status'
     while time.monotonic() < deadline:
         try:
@@ -96,6 +109,12 @@ def guard(record, timeout=120):
                 status = json.load(response)
             if healthy(status, record):
                 return 'healthy'
+        except urllib.error.HTTPError as error:
+            # Large folders can take minutes to look at, and until then the new build works. Only getting
+            # further than ever before counts, so one that keeps crashing is still replaced.
+            checked = folders_checked(error, record)
+            if checked > furthest:
+                deadline, furthest = time.monotonic() + folder_timeout, checked
         except (OSError, ValueError):
             pass
         time.sleep(1)

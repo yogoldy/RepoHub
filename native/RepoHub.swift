@@ -22,6 +22,11 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var packaged: PackagedApplication?
     var updates: AppUpdates?
     var hasLoadedMenu = false
+    var startScreen: StartScreen?
+    var setupCover: StartScreen?
+    var startClock = StartClock()
+    var startPolling: Timer?
+    var statusInFlight = false
     var statusGeneration = 0
     var lastAppliedStatusGeneration = 0
     var address = URL(string: "http://127.0.0.1:8767/")!
@@ -83,10 +88,9 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         popover.appearance = NSAppearance(named: .darkAqua)
         popover.behavior = .transient
         popoverWebView = view
-        if packaged == nil {
-            view.load(URLRequest(url: address.appendingPathComponent("menu.html")))
-            hasLoadedMenu = true
-        }
+        let screen = StartScreen()
+        screen.cover(view)
+        startScreen = screen
         let menu = NSMenu()
         let check = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         check.target = self
@@ -105,6 +109,11 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         pollStatus()
         polling = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.pollIfDue() }
         polling?.tolerance = 1
+        // Until the helper is ready, ask often, so that the panel fills as soon as it can.
+        startPolling = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self = self, !self.hasLoadedMenu else { timer.invalidate(); return }
+            if !self.statusInFlight { self.pollStatus() }
+        }
         // Opening the panel at every login would be intrusive; a login launch stays in the menu bar.
         if !CommandLine.arguments.contains("--background") && !LoginItem.launchedAsLoginItem() { showPopover() }
     }
@@ -211,14 +220,32 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         updateNotificationStatus()
         var statusRequest = URLRequest(url: address.appendingPathComponent("api/status"))
         statusRequest.timeoutInterval = 8
+        statusInFlight = true
         URLSession.shared.dataTask(with: statusRequest) { [weak self] data, response, error in
             guard let self = self else { return }
+            let starting = StartProgress.from(code: (response as? HTTPURLResponse)?.statusCode, data: data)
             // An error reply such as {"error": ...} is JSON too; only a 200 is a status report.
             let status = (response as? HTTPURLResponse)?.statusCode == 200
                 ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
             DispatchQueue.main.async {
+                if generation == self.statusGeneration { self.statusInFlight = false }
                 guard generation > self.lastAppliedStatusGeneration else { return }
                 self.lastAppliedStatusGeneration = generation
+                if (starting != nil || !self.hasLoadedMenu) && status == nil {
+                    let expected = self.startClock.observe(starting)
+                    if let starting = starting { self.startScreen?.show(starting) }
+                    if expected {
+                        self.unavailableSince = nil
+                        self.statusItem.button?.title = ""
+                        self.statusItem.button?.toolTip = "Repo Hub is starting"
+                        self.statusItem.button?.setAccessibilityLabel("Repo Hub is starting")
+                        return
+                    }
+                    if starting == nil {
+                        self.startScreen?.show(problem: "Repo Hub can't start its backup helper",
+                                               "Repo Hub keeps trying. Your backups have not been changed.")
+                    }
+                }
                 guard error == nil, let status = status else {
                     self.lastStatus = nil
                     self.statusItem.button?.title = " !"
@@ -235,6 +262,8 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                         self.statusItem.button?.title = " !"
                         self.statusItem.button?.toolTip = "RepoHub: another copy of RepoHub is running"
                         self.statusItem.button?.setAccessibilityLabel("RepoHub: another copy of RepoHub is running")
+                        self.startScreen?.show(problem: "Another copy of Repo Hub is running",
+                                               "Quit the other copy, then open this one again. Your backups have not been changed.")
                         self.updates?.record("failed", reason: "another_copy_running")
                         if !self.reportedConflict {
                             self.reportedConflict = true
@@ -249,15 +278,18 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                         self.statusItem.button?.title = " !"
                         self.statusItem.button?.toolTip = "RepoHub: application components do not match"
                         self.statusItem.button?.setAccessibilityLabel("RepoHub: application components do not match")
+                        self.startScreen?.show(problem: "Parts of Repo Hub don't match",
+                                               "Quit Repo Hub, install it again and open it. Your backups have not been changed.")
                         self.updates?.record("failed", reason: "component_mismatch")
                         return
                     }
-                    if !self.hasLoadedMenu {
-                        self.popoverWebView.load(URLRequest(url: self.address.appendingPathComponent("menu.html")))
-                        self.hasLoadedMenu = true
-                        self.updates?.record("ready", reason: "matching_helper")
-                    }
                 }
+                if !self.hasLoadedMenu {
+                    self.popoverWebView.load(URLRequest(url: self.address.appendingPathComponent("menu.html")))
+                    self.hasLoadedMenu = true
+                    self.updates?.record("ready", reason: "matching_helper")
+                }
+                self.startClock = StartClock()
                 self.unavailableSince = nil
                 self.lastStatus = status
                 self.lastStatusAt = Date()
@@ -512,6 +544,13 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === popoverWebView {
+            startScreen?.removeFromSuperview()
+            startScreen = nil
+        } else if webView === setupWebView {
+            setupCover?.removeFromSuperview()
+            setupCover = nil
+        }
         pollStatus()
     }
 
@@ -523,6 +562,9 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             setupWebView = view
             view.navigationDelegate = self
             view.underPageBackgroundColor = NSColor(calibratedRed: 0.063, green: 0.082, blue: 0.114, alpha: 1)
+            let cover = StartScreen(words: false)
+            cover.cover(view)
+            setupCover = cover
             view.load(URLRequest(url: address.appendingPathComponent("setup.html")))
         }
         // Retain the menu web view for shared status presentation while setup
@@ -534,6 +576,7 @@ final class HubDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func closeSetup() {
         popover.contentViewController?.view = popoverWebView
         setupWebView = nil
+        setupCover = nil
         pollStatus()
         showPopover()
     }

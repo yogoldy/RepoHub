@@ -448,8 +448,9 @@ class HelperStopping(Exception):
 
 
 class Hub:
-    def __init__(self, config, owns_staging=True):
+    def __init__(self, config, owns_staging=True, starting=None):
         config = dict(config)
+        self.starting = starting  # Told how far the first check is, for the app's start screen.
         self.trees, self.git_answers, self.previous_signatures, self.changing_until = {}, {}, {}, {}
         self.compare_seconds = {}  # How long the last full comparison of each folder took.
         self.deferred_since = {}  # When a folder's files first kept a backup from finishing.
@@ -555,6 +556,7 @@ class Hub:
             self.stopping, self.diagnostics.emit, owns_work=owns_staging,
             returned=self.registry.folder_restored, tested=self.practice_result)
         self.scan(deep=False)
+        self.starting = None
 
     def repositories(self):
         return self.registry.refresh()
@@ -734,7 +736,10 @@ class Hub:
         try:
             previous_rows = {row["id"]: row for row in self.status["repos"]}
             rows = []
-            for key, root in self.repositories().items():
+            repositories = self.repositories()
+            for key, root in repositories.items():
+                if self.starting is not None:
+                    self.starting.update(checked=len(rows), total=len(repositories))
                 if selected_keys is not None and key not in selected_keys:
                     if key in previous_rows:
                         rows.append(previous_rows[key])
@@ -2139,6 +2144,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.trusted_host():
             return self.send({"error": "Invalid host"}, 403)
+        if self.hub is None:
+            return self.send(self.server.starting_reply(), 503)
         path = unquote(urlparse(self.path).path)
         try:
             if path.startswith("/api/repo-settings/"):
@@ -2229,6 +2236,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(raw, kind=mimetypes.guess_type(str(target))[0] or "application/octet-stream", csp=self.view_csp())
 
     def do_POST(self):
+        if self.hub is None:
+            return self.send({"error": "Request blocked"}, 403)
         if not self.trusted_host() or self.headers.get("Origin") != self.origin or self.headers.get("X-RepoHub-Token") != self.hub.csrf:
             return self.send({"error": "Request blocked"}, 403)
         try:
@@ -2395,6 +2404,16 @@ class Handler(BaseHTTPRequestHandler):
 
 class ThreadingHTTPServer(StandardThreadingHTTPServer):
     """The local helper needs no hostname discovery or reverse DNS."""
+    hub = None  # Set once every folder was looked at. Until then only starting_reply is served.
+    starting = release = None
+
+    def starting_reply(self):
+        """How far the first check is. No folder names, and never mistaken for a status report."""
+        reply = {"error": "Repo Hub is starting", "starting": dict(self.starting or {})}
+        if self.release:
+            reply["application_release"] = dict(self.release)
+        return reply
+
     def server_bind(self):
         if self.server_address[0] != "127.0.0.1":
             raise ValueError("Loopback address required")
@@ -2484,10 +2503,16 @@ def main():
     # Only the copy that owns the port may touch saved state: a second copy's startup would
     # otherwise delete the archive the running copy is still writing.
     server = None if args.backup_once else claim_port(config, release)
-    hub = Hub(config, owns_staging=not args.backup_once)
+    identity = {key: release[key] for key in ("source_revision", "build", "bundle_id")} if args.bundled else None
+    if server:
+        # The first look at every folder can take a while. Say how far it is instead of not answering.
+        server.starting, server.release = {"checked": 0, "total": None}, identity
+        server.server_activate()
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+    hub = Hub(config, owns_staging=not args.backup_once, starting=server.starting if server else None)
     if args.bundled:
-        hub.application_release = {key: release[key] for key in
-                                   ("source_revision", "build", "bundle_id")}
+        hub.application_release = identity
         # Reports and exports say which release produced them, not a fixed "0.1.0".
         if hub.diagnostics.set_app_version(release.get("version")):
             allow_app_version(release["version"])
@@ -2508,8 +2533,7 @@ def main():
         parent = os.getppid()
         if parent != 1:
             threading.Thread(target=watch_parent, args=(hub, parent), daemon=True).start()
-    server.hub = hub
-    server.server_activate()  # Requests are accepted only once the helper can answer them.
+    server.hub = hub  # From here on, every request is answered.
     def scans():
         while True:
             time.sleep(config.get("scan_seconds", 30))
@@ -2545,7 +2569,7 @@ def main():
             hub.upload_check_due.wait(max(1, pause))
             hub.upload_check_due.clear()
     threading.Thread(target=cloud_checks, daemon=True).start()
-    server.serve_forever()
+    serving.join()
 
 
 if __name__ == "__main__":

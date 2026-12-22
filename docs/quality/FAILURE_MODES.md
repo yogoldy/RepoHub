@@ -1407,3 +1407,20 @@ Backups work without Git, which only adds branch and change counts. No placehold
 - `test_setup_service.SetupTests.test_an_error_from_macos_is_explained_in_words`
 
 **Remaining exposure:** The missing tools and the missing iCloud Drive are simulated. Neither was tried on a Mac that was just erased.
+
+## GR45 — A slow start says what it is doing
+
+The helper looked at every folder before it answered anything. Until then the panel was an empty white box beside a warning, and after two minutes the update check would have put the earlier version back.
+
+Answer from the first moment with a separate reply that counts folders and names none. Cover the page with a dark start screen until it has loaded, ask twice a second until then, and give a starting update more time while it gets further.
+
+No page, setting or action is served before the first check ends. The menu bar warns only when the helper stays silent for 20 seconds or stops at one folder for two minutes. An update that crashes again and again is still replaced.
+
+**Regression tests:**
+
+- `test_start_screen.StartTests.test_the_helper_says_how_far_it_is_and_does_nothing_else_until_ready`
+- `test_start_screen.StartTests.test_a_slow_first_check_never_undoes_a_good_update`
+- `test_start_screen.StartTests.test_a_start_that_stops_or_crashes_again_and_again_is_still_given_up`
+- `test_start_screen.StartTests.test_the_start_screen_is_dark_and_warns_only_when_something_is_wrong`
+
+**Remaining exposure:** The first check itself is as slow as the disk. A single folder that takes longer than 15 minutes would still make the update check give up.

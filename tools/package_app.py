@@ -58,7 +58,7 @@ RUNTIME_MODULES = (
     'report_preview.py',
     'report_delivery.py',
 )
-NATIVE = ('RepoHub.swift', 'LoginItem.swift', 'BackupReadiness.swift',
+NATIVE = ('RepoHub.swift', 'StartScreen.swift', 'LoginItem.swift', 'BackupReadiness.swift',
           'ProblemAlerts.swift', 'MenuBridge.swift', 'GitHubConnection.swift',
           'PackagedApplication.swift', 'AppUpdates.swift', 'MenuAppearance.swift',
           'GoogleSignIn.swift', 'DriveVault.swift', 'RecoveryCode.swift', 'DriveWorker.swift',
